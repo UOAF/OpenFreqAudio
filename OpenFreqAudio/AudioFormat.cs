@@ -2,7 +2,8 @@ namespace OpenFreqAudio;
 
 /// <summary>
 /// The audio format every part of OpenFreq shares: the rate the radio DSP, the Opus
-/// codec and the sound devices all run at, and the frame everything paces audio in.
+/// codec and the sound devices all run at, the frame everything paces audio in,
+/// and the silence that ends a talk-spurt.
 /// </summary>
 public static class AudioFormat
 {
@@ -15,4 +16,10 @@ public static class AudioFormat
     // slot and conceals a missing one, and OggOpusRecorder writes one at a time.
     public const int OpusFrameMs = 20;
     public const int OpusSamplesPerFrame = SampleRate * OpusFrameMs / 1000;
+
+    // A gap in a peer's audio longer than this ends its talk-spurt (PTT released),
+    // so the next audio starts a new one. The jitter buffer, the receive physics
+    // and the radio mixer all use it. It must be longer than any gap inside one
+    // transmission, such as the jitter buffer pausing playout for up to 250 ms to grow.
+    public const int TalkspurtGapMs = 500;
 }

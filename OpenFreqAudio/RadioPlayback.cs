@@ -94,6 +94,19 @@ public class RadioPlayback : IDisposable
         public required RadioEffect RadioEffect { get; set; }
         public required AudioParams CurrentParams { get; set; }
 
+        // The carrier from CurrentParams, smoothed over time so it never steps.
+        // Only touched on the DSP thread.
+        public required CarrierSmoother CarrierSmoother { get; init; }
+
+        // The carrier from CarrierSmoother at the start and end of this callback.
+        // The mixer ramps linearly between them.
+        // (We could step the smoother every audio sample, but this would be a lot more math
+        // for negligible gain - given a physics update rate of 5-10 Hz, this approach
+        // is only ever off by thousandths of a Hz in Doppler or dB in SNR.)
+        // Only ever touched on the DSP thread.
+        public CarrierState CarrierStart;
+        public CarrierState CarrierEnd;
+
         // Phase of this stream's carrier, relative to the channel frequency,
         // in radians, wrapped to [0, 2π). Integrated per sample in so that a change
         // in carrier frequency (e.g. Doppler shift) doesn't cause audible phase jumps.
@@ -476,6 +489,7 @@ public class RadioPlayback : IDisposable
                         _loggerFactory.CreateLogger<RadioEffect>())
                     { AmbientNoise = ambientNoise },
                 CurrentParams = audioParams,
+                CarrierSmoother = new CarrierSmoother(audioParams),
                 AmbientNoise = ambientNoise
             };
 
@@ -609,6 +623,7 @@ public class RadioPlayback : IDisposable
             RadioEffect = new RadioEffect(sampleRate, channels,
                 _loggerFactory.CreateLogger<RadioEffect>()),
             CurrentParams = audioParams,
+            CarrierSmoother = new CarrierSmoother(audioParams),
         };
 
         lock (_lock)
@@ -1125,7 +1140,19 @@ public class RadioPlayback : IDisposable
                     continue;
                 }
 
-                EndStreamGap(stream, callbackTicks);
+                bool firstAudio = stream.LastAudioTicks == 0;
+                double gapSeconds = EndStreamGap(stream, callbackTicks);
+
+                // Smooth the physics over this callback, continuing right where the previous left off.
+                var target = stream.CurrentParams;
+                // On the start of a new transmission, start with the last physics update.
+                if (firstAudio || gapSeconds * 1000 > TalkspurtGapMs)
+                {
+                    stream.CarrierSmoother.Reset(target);
+                }
+                stream.CarrierStart = stream.CarrierSmoother.Carrier;
+                stream.CarrierSmoother.Step(target, (double)samples / SampleRate);
+                stream.CarrierEnd = stream.CarrierSmoother.Carrier;
 
                 if (stream.Scratch.Length < take)
                 {
@@ -1241,8 +1268,11 @@ public class RadioPlayback : IDisposable
                         // (See UpdatedStreamParams)
                         var txParams = txStream.CurrentParams;
 
-                        // We need to convert from dB to linear power when weighing the signals.
-                        var relativePower = Math.Pow(10, txParams.ReceivedSnrDb / 20.0);
+                        // The carrier's level and frequency ramp across the callback from the
+                        // smoothed physics, so neither one steps. See CarrierSmoother.
+                        var start = txStream.CarrierStart;
+                        var end = txStream.CarrierEnd;
+                        var amplitudeSlope = (end.Amplitude - start.Amplitude) / samples;
 
                         // IRL the tune frequency of the _receiver_ is irrelevant so long as
                         // all our transmitters fall within the RX bandwidth around it,
@@ -1253,10 +1283,9 @@ public class RadioPlayback : IDisposable
                         // now that we're integrathing phase.)
                         // This is Just Fine since our envelope is unbothered by a rotation
                         // applied to all carriers at once - it's just the magnitude of the phasor.
-                        var offsetHz = (txParams.RadioFrequencyKHz - freqKhz) * 1e3
-                                       + txParams.RadioFrequencyKHz * 1e3 * (double)txParams.TuneOffsetPPM * 1e-6;
-
-                        var phaseStep = (TwoPi * offsetHz / SampleRate) % TwoPi;
+                        var phaseStepStart = PhaseStep(txParams.RadioFrequencyKHz, freqKhz, start.TuneOffsetPpm);
+                        var phaseStepEnd = PhaseStep(txParams.RadioFrequencyKHz, freqKhz, end.TuneOffsetPpm);
+                        var phaseStepSlope = (phaseStepEnd - phaseStepStart) / samples;
 
                         // Even if we're past this stream's available samples
                         // (jitter buffer shenanigans make streams different lengths)
@@ -1270,7 +1299,10 @@ public class RadioPlayback : IDisposable
                         for (int n = 0; n < samples; ++n)
                         {
                             var samp = n < txSamples.Length ? txSamples[n] : 0f;
-                            var amplitude = relativePower * (1 + samp * ModIndex);
+                            // n + 1 here and for the phase step, so the last sample lands on
+                            // CarrierEnd, which is where the next callback starts.
+                            var carrier = start.Amplitude + amplitudeSlope * (n + 1);
+                            var amplitude = carrier * (1 + samp * ModIndex);
 
                             // Sum IQ components _before_ taking the length of the vector,
                             // as that's a nonlinear operation.
@@ -1281,7 +1313,7 @@ public class RadioPlayback : IDisposable
                             // θ_k[n] = 2π · Fc_k · n / F_s,
                             // so a carrier that changes frequency doesn't give us audible phase jumps.
                             // Previously we would teleport the phase every physics update if Doppler changed.
-                            theta += phaseStep;
+                            theta += phaseStepStart + phaseStepSlope * (n + 1);
                             if (theta >= TwoPi) theta -= TwoPi;
                             else if (theta < 0) theta += TwoPi;
                         }
@@ -1507,11 +1539,13 @@ public class RadioPlayback : IDisposable
     /// Warn about that. A longer gap means the producer itself stopped, which is how a
     /// transmission ends, so say nothing.
     /// </summary>
-    private void EndStreamGap(RadioStream stream, long now)
+    /// <returns>How long the gap lasted in seconds, or 0 if there was none.</returns>
+    private double EndStreamGap(RadioStream stream, long now)
     {
+        double gapSeconds = 0;
         if (stream.GapStartTicks != 0)
         {
-            double gapSeconds = (double)(now - stream.GapStartTicks) / Stopwatch.Frequency;
+            gapSeconds = (double)(now - stream.GapStartTicks) / Stopwatch.Frequency;
             // Everything upstream paces audio one Opus frame at a time, so a shorter gap
             // than that is drift between the producer and the BASS callbacks.
             if (gapSeconds < (double)OpusSamplesPerFrame / SampleRate)
@@ -1528,6 +1562,16 @@ public class RadioPlayback : IDisposable
         }
 
         stream.LastAudioTicks = now;
+        return gapSeconds;
+    }
+
+    /// <summary>
+    /// How far a carrier's phase moves in one sample, relative to the channel frequency.
+    /// </summary>
+    private static double PhaseStep(int txKhz, int channelKhz, double tuneOffsetPpm)
+    {
+        var offsetHz = (txKhz - channelKhz) * 1e3 + txKhz * 1e3 * tuneOffsetPpm * 1e-6;
+        return (TwoPi * offsetHz / SampleRate) % TwoPi;
     }
 
     /// <summary>
@@ -1555,7 +1599,10 @@ public class RadioPlayback : IDisposable
         float agc = slot.Agc.D1;
         float squelchDetector = slot.SquelchDetector.D1;
         float lastOutput = output.IsEmpty ? 0f : output[^1];
-        var transmitters = transmittingStreams.Select(s => (s.StreamId, s.CurrentParams)).ToList();
+        // This thread keeps changing the smoother, so format it before the log runs on another thread.
+        var transmitters = transmittingStreams
+            .Select(s => (s.StreamId, s.CurrentParams, Smoothed: s.CarrierSmoother.ToString()))
+            .ToList();
 
         LogOffDspThread(logger => logger.LogError(
             "Reset receiver on {Frequency:F3} MHz (slot {SlotId}) after it went non-finite: " +
@@ -1564,7 +1611,7 @@ public class RadioPlayback : IDisposable
             freqKhz / 1000.0, slotId, agc, squelchDetector, lastOutput,
             transmitters.Count == 0
                 ? "none"
-                : string.Join("; ", transmitters.Select(t => $"{t.StreamId}: {t.CurrentParams}"))));
+                : string.Join("; ", transmitters.Select(t => $"{t.StreamId}: {t.CurrentParams}, smoothed {t.Smoothed}"))));
     }
 
     /// <summary>

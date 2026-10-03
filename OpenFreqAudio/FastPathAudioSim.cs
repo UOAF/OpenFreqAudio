@@ -72,7 +72,6 @@ namespace OpenFreqAudio
         {
             return $"ReceivedDb: {ReceivedDb}, ReceivedSnrDb: {ReceivedSnrDb}, FreeSpaceLossDb: {FreeSpaceLossDb}, TerrainLossDb: {TerrainLossDb}, TuneOffsetPPM: {TuneOffsetPPM}";
         }
-        
     }
 
     // ================================================================
@@ -404,7 +403,7 @@ namespace OpenFreqAudio
             // subtracts, constructive interference is capped at free space. Applied before terrain
             // so an over-sea path already in a null still accumulates terrain loss on top.
             ap.ReceivedDb += (float)twoRayDb;
-            
+
             // Doppler shift
             if (txVelocity.HasValue && rxVelocity.HasValue)
             {
