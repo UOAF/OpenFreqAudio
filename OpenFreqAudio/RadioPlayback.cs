@@ -350,6 +350,10 @@ public class RadioPlayback : IDisposable
     private bool _monitoring;       // device sink active
     private int _monitorStream;     // push stream on the monitor output device
     private OwnVoiceRadioRenderer? _ownVoiceRenderer;
+    // Keeps the capture mix under full scale. Reset when a capture starts, so it doesn't start
+    // with the last 2 ms of the previous one. Both are used only on the DSP thread.
+    private readonly PeakLimiter _captureLimiter = new(SampleRate, channels: 2);
+    private bool _wasCapturing;
     private float[] _recordStereo = [];
     private float[] _ownVoiceScratch = [];
     // Own mic samples pushed here from the recording callback (producer), drained on the
@@ -1051,6 +1055,8 @@ public class RadioPlayback : IDisposable
 
     private void SetupDSPAndPlay()
     {
+        var outputLimiter = new PeakLimiter(SampleRate, channels: 2);
+
         // This callback is fired continuously - to avoid stutters,
         // we need to provide length bytes of stereo audio samples.
         _dspProc = (_, _, bufferPtr, length, _) =>
@@ -1425,25 +1431,13 @@ public class RadioPlayback : IDisposable
                 {
                     // The straight mix is identical for every slot on this frequency,
                     // so build it once into _dspScratch.
+                    // A plain sum: the output limiter keeps it under full scale.
                     Array.Clear(_dspScratch, 0, samples);
-
-                    int numTransmitting = freqStreams.Count;
-                    if (numTransmitting > 0)
+                    foreach (var t in freqStreams)
                     {
-                        // Mix all streams with proper normalization
-                        foreach (var t in freqStreams)
+                        for (int i = 0; i < t.Samples.Length; ++i)
                         {
-                            for (int i = 0; i < t.Samples.Length; ++i)
-                            {
-                                _dspScratch[i] += t.Samples.Span[i];
-                            }
-                        }
-
-                        // Normalize by number of streams to prevent clipping
-                        float mixGain = 1.0f / (float)Math.Sqrt(numTransmitting);
-                        for (int i = 0; i < samples; ++i)
-                        {
-                            _dspScratch[i] *= mixGain;
+                            _dspScratch[i] += t.Samples.Span[i];
                         }
                     }
 
@@ -1475,8 +1469,16 @@ public class RadioPlayback : IDisposable
             // Capture for the session recording/monitor BEFORE sidetone is mixed in, so the
             // incoming side is "as heard" minus our own raw mic loopback. Our own voice
             // is added back rendered through the radio FX (CaptureRecordingFrame).
+            if (capturing && !_wasCapturing)
+                _captureLimiter.Reset();
+            _wasCapturing = capturing;
             if (capturing)
                 CaptureRecordingFrame(samples, recorder, monitorStream, ownVoiceRenderer);
+
+            // Several radios at once and high volume settings can add up past full scale.
+            // Clipping there would make loud, broadband pops, far outside our 300-3000 Hz passband.
+            // Sidetone goes in after the limiter, so it doesn't get the limiter's 2 ms delay.
+            outputLimiter.Process(_stereoBuffer.AsSpan(0, stereoOutputSamples));
 
             // Sidetone: mix own voice (mono) into stereo output
             // No AGC/ALC
@@ -1499,8 +1501,11 @@ public class RadioPlayback : IDisposable
                 }
             }
 
-            // In case several channels transmitting at once make us clip:
-            PeakLimit(_stereoBuffer.AsSpan(0, stereoOutputSamples));
+            // Sidetone can't clip alone (the mic audio is within full scale, and its volume is at most 1),
+            // but it can add to loud receive audio. A clamp touches only the samples that overflow,
+            // and adds no delay.
+            foreach (ref float s in _stereoBuffer.AsSpan(0, stereoOutputSamples))
+                s = Math.Clamp(s, -1f, 1f);
 
             Marshal.Copy(_stereoBuffer, 0, bufferPtr, stereoOutputSamples);
         };
@@ -1622,39 +1627,6 @@ public class RadioPlayback : IDisposable
         ThreadPool.QueueUserWorkItem(_ => log(_logger));
 
     /// <summary>
-    /// A brickwall limiter: leave the buffer alone unless a peak would clip full scale (±1),
-    /// then scale the whole buffer down so the loudest sample sits at ±1.
-    /// No makeup boost here - headroom is what lets the per-radio volume knob (slot.Volume)
-    /// and the Master Volume slider (0–200 %) actually control loudness instead of everything
-    /// pinning at the clip.
-    /// </summary>
-    /// <remarks>
-    /// Since every sink (BASS and Opus encoders) saturates at full scale,
-    /// and saturation is nonlinear, clipping creates loud, broadband pops,
-    /// well outside our 300-3000 Hz passband. This sounds very loud by comparison
-    /// and breaks our radio illusions without this limiter.
-    /// </remarks>
-    private static void PeakLimit(Span<float> buffer)
-    {
-        var peak = 0f;
-        foreach (var sample in buffer)
-        {
-            peak = MathF.Max(peak, MathF.Abs(sample));
-        }
-
-        // A NaN peak fails this test, so a poisoned buffer goes through untouched.
-        // The non-finite check in the DSP loop catches it instead.
-        if (peak > 1f)
-        {
-            var limitGain = 1f / peak;
-            for (var i = 0; i < buffer.Length; ++i)
-            {
-                buffer[i] = Math.Clamp(buffer[i] * limitGain, -1f, 1f);
-            }
-        }
-    }
-
-    /// <summary>
     /// Build one stereo recording frame (incoming as heard, with pan, + own voice with the
     /// radio tone, panned centre) and feed it to the encoder. Runs on
     /// the DSP thread; the encode itself happens on the recorder's own thread.
@@ -1694,7 +1666,7 @@ public class RadioPlayback : IDisposable
         }
 
         // In case multiple RX channels plus our own voice make us clip:
-        PeakLimit(_recordStereo.AsSpan(0, stereo));
+        _captureLimiter.Process(_recordStereo.AsSpan(0, stereo));
 
         // File sink: queued to the recorder's own encode thread.
         recorder?.Write(_recordStereo.AsSpan(0, stereo));
