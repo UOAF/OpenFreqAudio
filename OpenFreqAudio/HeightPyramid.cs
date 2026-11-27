@@ -1,29 +1,65 @@
 using System.IO.MemoryMappedFiles;
+using Microsoft.Extensions.Logging;
 
 namespace OpenFreqAudio.TerrainSampling;
 
 /// <summary>
-/// Memory-maps the BMS terrain heightmap ("digital elevation map - DEM") file.
-/// We expect this to be very large (32768^2 Int16),
+/// A heightmap cell that BMS levels (flattens) when it loads the terrain,
+/// and the cell's height after leveling, in feet.
+/// </summary>
+/// <param name="X">Heightmap column</param>
+/// <param name="Y">Heightmap row</param>
+public readonly record struct LevelingRecord(int X, int Y, short HeightFeet);
+
+/// <summary>
+/// Memory-maps a BMS map file of int16 samples:
+/// the terrain heightmap ("digital elevation map" - DEM), or the water map.
+/// We expect the heightmap to be very large (32768^2 Int16),
 /// so let the OS page it in and out for us on demand
 /// instead of keeping the entire thing resident.
 /// </summary>
-public class DEMReader : IDisposable
+/// <remarks>
+/// We get the view's pointer once, when we open the file, and release it in <see cref="Dispose"/>.
+/// So a read takes no handle reference, and costs one bounds check.
+/// But a read after Dispose reads unmapped memory, which crashes the process.
+/// So do not dispose a reader while another thread can still read it.
+/// </remarks>
+public unsafe class DEMReader : IDisposable
 {
     private readonly MemoryMappedFile mmf;
     private readonly MemoryMappedViewAccessor accessor;
+    private readonly Int16* data;
+    private readonly long count;
+    // 1 while we hold the view's pointer
+    private int holdsPointer;
     public readonly int Width;
     public readonly int Height;
+
     public DEMReader(string path, int width, int height)
     {
         this.Width = width;
         this.Height = height;
+        count = (long)width * height;
 
         mmf = MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
-        accessor = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
-        if (accessor.SafeMemoryMappedViewHandle.ByteLength < (ulong)width * (ulong)height * 2)
+        try
         {
-            throw new ArgumentOutOfRangeException($"{path} does not have enough bytes to be {width}x{height}");
+            accessor = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+            if (accessor.SafeMemoryMappedViewHandle.ByteLength < (ulong)count * 2)
+            {
+                throw new ArgumentOutOfRangeException($"{path} does not have enough bytes to be {width}x{height}");
+            }
+            byte* p = null;
+            accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
+            holdsPointer = 1;
+            data = (Int16*)(p + accessor.PointerOffset);
+        }
+        catch
+        {
+            accessor?.Dispose();
+            mmf.Dispose();
+            GC.SuppressFinalize(this);
+            throw;
         }
     }
 
@@ -38,30 +74,34 @@ public class DEMReader : IDisposable
     /// <remarks>Helpful for traversing a row without multiplying y * width each time</remarks>
     public Int16 Sample(long offset)
     {
-        return accessor.ReadInt16(offset * 2);
+        if ((ulong)offset >= (ulong)count) throw new ArgumentOutOfRangeException(nameof(offset));
+        return data[offset];
     }
 
     /// <summary>
-    /// Acquires a raw pointer to the int16 sample data for fast bulk reads (when building
-    /// the pyramid). Must be paired with <see cref="ReleaseRawPointer"/>.
-    /// Later individual lookups should use <see cref="Sample(long)"/> (bounds-checked) instead.
+    /// The samples, row by row, for fast bulk reads with no bounds checks (when building the pyramid).
+    /// Valid until <see cref="Dispose"/>.
     /// </summary>
-    internal unsafe Int16* AcquireRawPointer()
-    {
-        byte* p = null;
-        accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
-        return (Int16*)(p + accessor.PointerOffset);
-    }
-
-    internal void ReleaseRawPointer()
-    {
-        accessor.SafeMemoryMappedViewHandle.ReleasePointer();
-    }
+    internal Int16* Data => data;
 
     public void Dispose()
     {
+        ReleasePointer();
         accessor.Dispose();
         mmf.Dispose();
+        GC.SuppressFinalize(this);
+    }
+
+    // While we hold the pointer, the view's own finalizer cannot unmap it.
+    // So if nobody disposes this reader, release the pointer here, and let that finalizer unmap the view.
+    ~DEMReader() => ReleasePointer();
+
+    private void ReleasePointer()
+    {
+        if (Interlocked.Exchange(ref holdsPointer, 0) == 1)
+        {
+            accessor.SafeMemoryMappedViewHandle.ReleasePointer();
+        }
     }
 }
 
@@ -103,76 +143,124 @@ class Level
 /// and half that 128 MB. Instead, skip some levels until the first above the base heightmap
 /// is 32x smaller. Now it's only 2 MB, and when we subdivide it,
 /// we still only have to walk at most 32 pixels of the base heightmap.
+///
+/// BMS does not use the heights in the heightmap file as they are.
+/// "Flattening" or "leveling" terrain (e.g. for airbases) is done from polygons,
+/// then sea/river/lakebeds are raised to water level from a separate water map.
+/// To represent this compactly (it's the memory, stupid!),
+/// - Leveled heights go in a sparse overlay of 32x32 blocks, one for each L1 cell that applies leveling.
+/// - The water map stays a separate file, which we map like the heightmap.
+/// - Each L1 cell has a 16-bit word that tells us where to find its heights (see <see cref="L1Word"/>).
 /// </summary>
 /// <seealso cref="https://en.wikipedia.org/wiki/Quadtree"/>
 public sealed class HeightPyramid : IDisposable
 {
+    // Each L1 cell covers 32x32 base cells, and each overlay block covers one L1 cell.
+    private const int BlockShift = 5;
+    private const int BlockSize = 1 << BlockShift;
+    private const int BlockCells = BlockSize * BlockSize;
+
     private readonly DEMReader map;
     private readonly List<Level> levels;
+    private readonly int l1Width;
+    private readonly ushort[] l1Words;
+    private readonly short[] overlay;
+    private readonly DEMReader? water;
+    private readonly int waterWidth;
+    // Each water map pixel covers waterRatio x waterRatio base cells.
+    private readonly int waterRatio;
 
-    public static HeightPyramid FromFile(string path, int width, int height)
+    /// <summary>
+    /// The 16-bit word for each L1 cell.
+    /// </summary>
+    /// <remarks>
+    /// Bits 0-13 hold the overlay block index + 1, or 0 if the cell has no leveling.
+    /// Bits 14-15 hold the <see cref="WaterClass"/> of the cell's base cells.
+    /// So a zeroed array means "no leveling and dry".
+    /// </remarks>
+    internal static class L1Word
     {
-        return new HeightPyramid(path, width, height);
+        public const int BlockMask = 0x3FFF;
+        public const int WaterShift = 14;
+
+        public static int Block(ushort word) => word & BlockMask;
+        public static WaterClass Water(ushort word) => (WaterClass)(word >> WaterShift);
+        public static ushort Pack(int block, WaterClass water) => (ushort)(block | ((int)water << WaterShift));
+    }
+
+    /// <summary>
+    /// Which base cells of an L1 cell are water.
+    /// BMS calls a cell water when its water surface is at or above its leveled ground height.
+    /// </summary>
+    internal enum WaterClass
+    {
+        Dry = 0,
+        AllWater = 1,
+        Mixed = 2,
+    }
+
+    /// <summary>
+    /// The most overlay blocks that the 14-bit block index in <see cref="L1Word"/> can address.
+    /// </summary>
+    internal const int MaxOverlayBlocks = L1Word.BlockMask;
+
+    /// <param name="path">The BMS heightmap file, int16 feet</param>
+    /// <param name="width">Heightmap columns</param>
+    /// <param name="height">Heightmap rows</param>
+    /// <param name="waterPath">
+    /// The BMS water map file, int16 feet. It must be square,
+    /// and the heightmap size must be a multiple of the water map size.
+    /// If null, no cell is water.
+    /// </param>
+    /// <param name="leveling">
+    /// Leveled heights to apply over the file, in BMS order.
+    /// If a cell has more than one record, the last one wins.
+    /// </param>
+    /// <param name="logger">Logs problems that let us load the map without leveling</param>
+    public static HeightPyramid FromFile(string path, int width, int height,
+        string? waterPath = null, IReadOnlyList<LevelingRecord>? leveling = null, ILogger? logger = null)
+    {
+        return new HeightPyramid(path, width, height, waterPath, leveling, logger);
     }
 
     // Expensive construction hidden behind a factory method
-    private HeightPyramid(string path, int width, int height)
+    private HeightPyramid(string path, int width, int height,
+        string? waterPath, IReadOnlyList<LevelingRecord>? leveling, ILogger? logger)
     {
-        map = new DEMReader(path, width, height);
-        levels = new List<Level>();
-
         // Make the first pyramid level 32x smaller.
         // (For the 2 GB BMS heightmaps, this gives us a 2MB map, with each pixel mapping ~1km)
-        if (width < 32 || height < 32)
+        if (width < BlockSize || height < BlockSize)
         {
             throw new InvalidDataException($"{path} is an absurdly small height map ({width}x{height})");
         }
-        // We want to round the dimensions up - for a 63-pixel map,
-        // we want two subsamples [0, 32) and [32, 63).
-        var l1w = (width + 31) / 32;
-        var l1h = (height + 31) / 32;
-        Level l1 = new Level(l1w, l1h);
-        // This is the expensive level — it touches every base heightmap sample.
-        // Read through a raw pointer acquired once (no per-sample bounds check from ReadInt16()),
-        // and parallelize over output rows.
-        // Each (bx,by) cell writes a distinct samples[] index, so no locking is needed.
-        // Individual lookups elsewhere still go through DEMReader.Sample (ReadInt16).
-        // (The coarser levels below are tiny and stay serial.)
-        unsafe
+
+        map = new DEMReader(path, width, height);
+        try
         {
-            IntPtr basePtr = (IntPtr)map.AcquireRawPointer();
-            try
+            levels = new List<Level>();
+            // We want to round the dimensions up - for a 63-pixel map,
+            // we want two subsamples [0, 32) and [32, 63).
+            l1Width = (width + BlockSize - 1) / BlockSize;
+            var l1h = (height + BlockSize - 1) / BlockSize;
+            l1Words = new ushort[l1Width * l1h];
+
+            if (waterPath != null)
             {
-                Parallel.For(0, l1h, by =>
-                {
-                    Int16* data = (Int16*)basePtr;
-                    int blockY = by * 32;
-                    int yEnd = Math.Min(blockY + 32, height);
-                    int rowBase = by * l1w;
-                    for (int bx = 0; bx < l1w; bx++)
-                    {
-                        int blockX = bx * 32;
-                        int xEnd = Math.Min(blockX + 32, width);
-                        // Max of the 32x32 heightmap square with corner (blockX, blockY).
-                        Int16 acc = Int16.MinValue;
-                        for (int y = blockY; y < yEnd; ++y)
-                        {
-                            long yOff = (long)y * width;
-                            for (int x = blockX; x < xEnd; ++x)
-                            {
-                                acc = Math.Max(acc, data[yOff + x]);
-                            }
-                        }
-                        l1.samples[rowBase + bx] = acc;
-                    }
-                });
+                (water, waterWidth, waterRatio) = OpenWaterMap(waterPath, width, height);
             }
-            finally
+
+            unsafe
             {
-                map.ReleaseRawPointer();
+                overlay = BuildOverlay(map.Data, leveling, logger);
+                levels.Add(BuildL1(map.Data, l1h));
             }
         }
-        levels.Add(l1);
+        catch
+        {
+            water?.Dispose();
+            map.Dispose();
+            throw;
+        }
 
         // Then for each subsequent level, go down 2x until we have a single pixel
         // that's "the max height of the entire map"
@@ -209,17 +297,280 @@ public sealed class HeightPyramid : IDisposable
         }
     }
 
+    /// <summary>
+    /// Opens the water map. BMS stores it at a lower resolution than the heightmap.
+    /// </summary>
+    private static (DEMReader samples, int width, int ratio) OpenWaterMap(string path, int width, int height)
+    {
+        long bytes = new FileInfo(path).Length;
+        int waterWidth = (int)Math.Sqrt(bytes / 2);
+        if (waterWidth == 0 || (long)waterWidth * waterWidth * 2 != bytes)
+        {
+            throw new InvalidDataException($"{path} is not a square map of int16 samples ({bytes} bytes)");
+        }
+        if (width != height || width % waterWidth != 0)
+        {
+            throw new InvalidDataException(
+                $"The {width}x{height} heightmap is not a multiple of the {waterWidth}x{waterWidth} water map {path}");
+        }
+
+        return (new DEMReader(path, waterWidth, waterWidth), waterWidth, width / waterWidth);
+    }
+
+    /// <summary>
+    /// Copies each 32x32 block that has leveling from the raw map, then writes the leveled heights over it.
+    /// Also writes each block's index into its L1 word.
+    /// </summary>
+    private unsafe short[] BuildOverlay(Int16* data, IReadOnlyList<LevelingRecord>? leveling, ILogger? logger)
+    {
+        if (leveling == null || leveling.Count == 0) return [];
+
+        var blockCells = new List<int>();
+        foreach (var record in leveling)
+        {
+            if ((uint)record.X >= (uint)Width || (uint)record.Y >= (uint)Height)
+            {
+                throw new ArgumentOutOfRangeException(nameof(leveling),
+                    $"Leveling record {record} is outside the {Width}x{Height} map");
+            }
+            int cell = L1Cell(record.X, record.Y);
+            if (l1Words[cell] != 0) continue;
+            if (blockCells.Count == MaxOverlayBlocks)
+            {
+                logger?.LogError("Terrain leveling needs more than {MaxBlocks} blocks. Loading terrain without leveling.",
+                    MaxOverlayBlocks);
+                Array.Clear(l1Words);
+                return [];
+            }
+            blockCells.Add(cell);
+            l1Words[cell] = L1Word.Pack(blockCells.Count, WaterClass.Dry);
+        }
+
+        var result = new short[blockCells.Count * BlockCells];
+        for (int i = 0; i < blockCells.Count; i++)
+        {
+            int blockX = blockCells[i] % l1Width * BlockSize;
+            int blockY = blockCells[i] / l1Width * BlockSize;
+            // Blocks on the right and bottom edges can be partial.
+            // Nothing reads their cells past the edge, since sampling clamps to the map.
+            int rowLength = Math.Min(BlockSize, Width - blockX);
+            int yEnd = Math.Min(blockY + BlockSize, Height);
+            for (int y = blockY; y < yEnd; y++)
+            {
+                new ReadOnlySpan<short>(data + (long)y * Width + blockX, rowLength)
+                    .CopyTo(result.AsSpan(i * BlockCells + ((y - blockY) << BlockShift)));
+            }
+        }
+
+        foreach (var record in leveling)
+        {
+            result[OverlayIndex(l1Words[L1Cell(record.X, record.Y)], record.X, record.Y)] = record.HeightFeet;
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Builds the first pyramid level, and the water class bits of the L1 words.
+    /// Each L1 sample is the max of the merged heights (leveled ground, raised to the water surface)
+    /// of its base cells.
+    /// </summary>
+    /// <remarks>
+    /// This is the expensive level — it touches every base heightmap sample.
+    /// Read through the raw pointers, with no bounds check for each sample,
+    /// and parallelize over output rows.
+    /// Each (bx,by) cell writes a distinct samples[] and l1Words[] index, so no locking is needed.
+    /// Individual lookups elsewhere go through DEMReader.Sample, which checks bounds.
+    /// (The coarser levels are tiny and stay serial.)
+    /// </remarks>
+    private unsafe Level BuildL1(Int16* data, int l1h)
+    {
+        int width = Width;
+        int height = Height;
+        int l1w = l1Width;
+        var l1 = new Level(l1w, l1h);
+        IntPtr basePtr = (IntPtr)data;
+        Parallel.For(0, l1h, by =>
+        {
+            Int16* raw = (Int16*)basePtr;
+            // Each water pixel under a block covers columns [segmentEnd[k - 1], segmentEnd[k]) of the block.
+            int* segmentEnd = stackalloc int[BlockSize];
+            int* segmentWaterX = stackalloc int[BlockSize];
+            short* waterPtr = water == null ? null : water.Data;
+            fixed (short* overlayPtr = overlay)
+            {
+                int blockY = by * BlockSize;
+                int yEnd = Math.Min(blockY + BlockSize, height);
+                for (int bx = 0; bx < l1w; bx++)
+                {
+                    int cell = by * l1w + bx;
+                    int blockX = bx * BlockSize;
+                    int rowLength = Math.Min(BlockSize, width - blockX);
+                    int block = L1Word.Block(l1Words[cell]);
+
+                    int segments = 0;
+                    if (waterPtr != null)
+                    {
+                        for (int i = 0; i < rowLength; i = segmentEnd[segments++])
+                        {
+                            int waterX = (blockX + i) / waterRatio;
+                            segmentWaterX[segments] = waterX;
+                            segmentEnd[segments] = Math.Min(rowLength, (waterX + 1) * waterRatio - blockX);
+                        }
+                    }
+
+                    // The leveled heights of the square's rows, from the overlay block or the raw map
+                    Int16* ground;
+                    int stride;
+                    if (block == 0)
+                    {
+                        ground = raw + (long)blockY * width + blockX;
+                        stride = width;
+                    }
+                    else
+                    {
+                        ground = overlayPtr + (block - 1) * BlockCells;
+                        stride = BlockSize;
+                    }
+
+                    // Max of the merged heights (max(ground, water), as in BMS)
+                    // of the 32x32 heightmap square with corner (blockX, blockY).
+                    Int16 acc = Int16.MinValue;
+                    bool anyWater = false;
+                    bool allWater = true;
+                    for (int y = blockY; y < yEnd; ++y, ground += stride)
+                    {
+                        if (waterPtr == null)
+                        {
+                            for (int i = 0; i < rowLength; ++i) acc = Math.Max(acc, ground[i]);
+                            continue;
+                        }
+
+                        short* waterRow = waterPtr + (long)(y / waterRatio) * waterWidth;
+                        for (int k = 0, i = 0; k < segments; ++k)
+                        {
+                            short w = waterRow[segmentWaterX[k]];
+                            for (; i < segmentEnd[k]; ++i)
+                            {
+                                short h = ground[i];
+                                bool wet = w >= h;
+                                acc = Math.Max(acc, Math.Max(h, w));
+                                anyWater |= wet;
+                                allWater &= wet;
+                            }
+                        }
+                    }
+                    l1.samples[cell] = acc;
+                    if (anyWater)
+                    {
+                        l1Words[cell] = L1Word.Pack(block, allWater ? WaterClass.AllWater : WaterClass.Mixed);
+                    }
+                }
+            }
+        });
+        return l1;
+    }
+
     public const double FeetToMeters = 0.3048;
 
     public int Width => map.Width;
     public int Height => map.Height;
 
-    /// <summary>Clamped native-resolution sample, raw int16 feet.</summary>
+    /// <summary>
+    /// Clamped native-resolution sample, int16 feet.
+    /// This is the height that BMS uses: the file's height, leveled,
+    /// then raised to the water surface where there is water.
+    /// </summary>
     public short SampleNativeFeet(int x, int y)
     {
         x = Math.Clamp(x, 0, map.Width - 1);
         y = Math.Clamp(y, 0, map.Height - 1);
-        return map.Sample(x, y);
+        ushort word = l1Words[L1Cell(x, y)];
+        WaterClass waterClass = L1Word.Water(word);
+        // Every merged height in an all-water cell is the water height, so we can skip the ground read.
+        if (waterClass == WaterClass.AllWater) return WaterAt(x, y);
+        short ground = LeveledAt(x, y, word);
+        return waterClass == WaterClass.Mixed ? Math.Max(ground, WaterAt(x, y)) : ground;
+    }
+
+    /// <summary>
+    /// Tells if the clamped sample at (x, y) is water, and gives the height of the water surface.
+    /// </summary>
+    /// <remarks>
+    /// Like BMS, we call a cell water when the water map is at or above the leveled ground.
+    /// That includes the sea, lakes, rivers and lagoons, at any surface height.
+    /// Dry land below sea level is not water.
+    /// </remarks>
+    /// <param name="surfaceFeet">The height of the water surface, or 0 if the cell is not water</param>
+    public bool TryGetWaterSurface(int x, int y, out short surfaceFeet)
+    {
+        x = Math.Clamp(x, 0, map.Width - 1);
+        y = Math.Clamp(y, 0, map.Height - 1);
+        ushort word = l1Words[L1Cell(x, y)];
+        WaterClass waterClass = L1Word.Water(word);
+        if (waterClass != WaterClass.Dry)
+        {
+            short surface = WaterAt(x, y);
+            if (waterClass == WaterClass.AllWater || surface >= LeveledAt(x, y, word))
+            {
+                surfaceFeet = surface;
+                return true;
+            }
+        }
+        surfaceFeet = 0;
+        return false;
+    }
+
+    /// <summary>Tells if the clamped sample at (x, y) is water.</summary>
+    /// <seealso cref="TryGetWaterSurface"/>
+    public bool IsWater(int x, int y) => TryGetWaterSurface(x, y, out _);
+
+    /// <summary>The ground height after leveling, before the water merge</summary>
+    private short LeveledAt(int x, int y, ushort word) =>
+        L1Word.Block(word) == 0 ? map.Sample(x, y) : overlay[OverlayIndex(word, x, y)];
+
+    private short WaterAt(int x, int y) => water!.Sample((long)(y / waterRatio) * waterWidth + x / waterRatio);
+
+    private int L1Cell(int x, int y) => (y >> BlockShift) * l1Width + (x >> BlockShift);
+
+    private static int OverlayIndex(ushort word, int x, int y) =>
+        (L1Word.Block(word) - 1) * BlockCells + ((y & (BlockSize - 1)) << BlockShift) + (x & (BlockSize - 1));
+
+    /// <summary>How many 32x32 blocks have leveling</summary>
+    public int OverlayBlockCount => overlay.Length / BlockCells;
+
+    /// <summary>
+    /// The RAM, in bytes, that leveling and water add to the pyramid.
+    /// The water map is a mapped file, like the heightmap, so it is not in this count.
+    /// </summary>
+    public (long Overlay, long L1Words) LevelingAndWaterBytes =>
+        ((long)overlay.Length * sizeof(short), (long)l1Words.Length * sizeof(ushort));
+
+    internal int LevelCount => levels.Count;
+
+    /// <summary>The max height, in feet, of the cell at the given level that covers base cell (x, y)</summary>
+    internal short MaxAt(int level, int x, int y)
+    {
+        Level lvl = levels[level];
+        int shift = BlockShift + level;
+        return lvl.samples[(y >> shift) * lvl.width + (x >> shift)];
+    }
+
+    internal WaterClass WaterClassAt(int x, int y) => L1Word.Water(l1Words[L1Cell(x, y)]);
+
+    /// <summary>How many L1 cells have no water, only water, or both</summary>
+    public (int dry, int allWater, int mixed) CountWaterClasses()
+    {
+        int dry = 0, allWater = 0, mixed = 0;
+        foreach (ushort word in l1Words)
+        {
+            switch (L1Word.Water(word))
+            {
+                case WaterClass.Dry: dry++; break;
+                case WaterClass.AllWater: allWater++; break;
+                default: mixed++; break;
+            }
+        }
+        return (dry, allWater, mixed);
     }
 
     /// <summary>
@@ -395,5 +746,6 @@ public sealed class HeightPyramid : IDisposable
     public void Dispose()
     {
         map.Dispose();
+        water?.Dispose();
     }
 }

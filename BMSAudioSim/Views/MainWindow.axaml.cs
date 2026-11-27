@@ -21,7 +21,6 @@ using OpenFreqAudio.TerrainSampling;
 using ReactiveUI;
 using ReactiveUI.Avalonia;
 using ScottPlot;
-using SkiaSharp;
 using Color = ScottPlot.Color;
 using Colors = ScottPlot.Colors;
 using Cursor = Avalonia.Input.Cursor;
@@ -32,7 +31,6 @@ namespace BMSAudioSim.Views;
 
 public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
 {
-    private const int HEIGHTMAP_SIZE = 32768;
     private const int PREVIEW_SIZE = 2048;
 
     // Pixels-per-(m/s) for velocity vector display at zoom == 1.
@@ -42,16 +40,15 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
     // Simulation tick interval in milliseconds.
     private const int SIMULATION_TICK_MS = 100;
 
-    // Map cell size in meters per pixel — mirrors the value used when loading the heightmap.
-    private const double CELL_SIZE_METERS = 1024.0 * 1000.0 / HEIGHTMAP_SIZE; // ≈ 31.25 m/px
-
-    private string? _previewImagePath;
     private int clickCount = 0;
     private (int x, int y)? _sender1Pos;
     private (int x, int y)? _sender2Pos;
     private (int x, int y)? _receiverPos;
     private FastPathAudioSim? _fastPathAudioSim;
-    private HeightPyramid? _pyramid;
+    private TheaterTerrain? _terrain;
+    // Map positions are null until a heightmap loads, so nothing uses these values before that.
+    private int MapSamples => _terrain?.Samples ?? 0;
+    private double CellSizeMeters => _terrain?.CellSizeMeters ?? 0;
     private AudioParams? _signal1Params;
     private AudioParams? _signal2Params;
     private RadioPlayback _radioPlayback;
@@ -180,10 +177,10 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
     /// Move a map-pixel position by velocity (m/s) × dt (s), clamped to map bounds.
     /// Velocity direction: +vx = East (increasing X), +vy = South (increasing Y).
     /// </summary>
-    private static (int x, int y) AdvancePosition((int x, int y) pos, (double vx, double vy, double vz) vel, double dt)
+    private (int x, int y) AdvancePosition((int x, int y) pos, (double vx, double vy, double vz) vel, double dt)
     {
-        double newX = pos.x + vel.vx * dt / CELL_SIZE_METERS;
-        double newY = pos.y + vel.vy * dt / CELL_SIZE_METERS;
+        double newX = pos.x + vel.vx * dt / CellSizeMeters;
+        double newY = pos.y + vel.vy * dt / CellSizeMeters;
         return ClampMapPos(((int)Math.Round(newX), (int)Math.Round(newY)));
     }
 
@@ -220,7 +217,7 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
     /// </summary>
     private void OnCanvasPointerPressed(object? sender, PointerPressedEventArgs e)
     {
-        if (_pyramid == null || HeightmapImage.Source == null) return;
+        if (_terrain == null || HeightmapImage.Source == null) return;
 
         var canvasPos = e.GetPosition(MarkerCanvas);
         var target = FindDragTarget(canvasPos);
@@ -389,8 +386,8 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
         return (vel.vx + delta.X / scale, vel.vy + delta.Y / scale, 0);
     }
 
-    private static (int x, int y) ClampMapPos((int x, int y) pos) =>
-        (Math.Clamp(pos.x, 0, HEIGHTMAP_SIZE - 1), Math.Clamp(pos.y, 0, HEIGHTMAP_SIZE - 1));
+    private (int x, int y) ClampMapPos((int x, int y) pos) =>
+        (Math.Clamp(pos.x, 0, MapSamples - 1), Math.Clamp(pos.y, 0, MapSamples - 1));
 
     private static double Distance(Point a, Point b)
     {
@@ -427,7 +424,7 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
             actualHeight = actualWidth / imageAspect;
         }
 
-        return (actualWidth / HEIGHTMAP_SIZE, actualHeight / HEIGHTMAP_SIZE);
+        return (actualWidth / MapSamples, actualHeight / MapSamples);
     }
 
     /// <summary>
@@ -467,8 +464,8 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
 
         if (relX < 0 || relX > 1 || relY < 0 || relY > 1) return null;
 
-        int mapX = Math.Clamp((int)(relX * HEIGHTMAP_SIZE), 0, HEIGHTMAP_SIZE - 1);
-        int mapY = Math.Clamp((int)(relY * HEIGHTMAP_SIZE), 0, HEIGHTMAP_SIZE - 1);
+        int mapX = Math.Clamp((int)(relX * MapSamples), 0, MapSamples - 1);
+        int mapY = Math.Clamp((int)(relY * MapSamples), 0, MapSamples - 1);
         return (mapX, mapY);
     }
 
@@ -656,8 +653,8 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
             offsetY = (imageBounds.Height - actualHeight) / 2;
         }
 
-        double relX = (double)mapX / HEIGHTMAP_SIZE;
-        double relY = (double)mapY / HEIGHTMAP_SIZE;
+        double relX = (double)mapX / MapSamples;
+        double relY = (double)mapY / MapSamples;
 
         double canvasX = imageBounds.Left + offsetX + relX * actualWidth;
         double canvasY = imageBounds.Top  + offsetY + relY * actualHeight;
@@ -711,40 +708,33 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
 
         if (file.Count > 0)
         {
-            // HeightPyramid's ctor scans the full DEM to build the max-pyramid; keep the UI thread free.
-            _pyramid = await Task.Run(() => HeightPyramid.FromFile(file[0].Path.LocalPath, HEIGHTMAP_SIZE, HEIGHTMAP_SIZE));
             await LoadHeightmapAsync(file[0].Path.LocalPath);
         }
     }
 
-    private async Task LoadHeightmapAsync(string filePath)
+    private async Task LoadHeightmapAsync(string heightmapPath)
     {
         try
         {
             StatusText.Text = "Loading heightmap...";
+            var files = TheaterTerrainFiles.FromHeightmapPath(heightmapPath, FindObjectDir(heightmapPath));
+            var logger = _loggerFactory.CreateLogger<TheaterTerrain>();
+            // Loading scans the full heightmap, so we keep the UI thread free.
+            var terrain = await Task.Run(() => TheaterTerrain.Load(files, logger));
 
-            // Load the raw heightmap data
-            var cellSizeM = 1024d * 1000d / HEIGHTMAP_SIZE;
-            if (_pyramid != null)
-                _fastPathAudioSim = new FastPathAudioSim(_pyramid, originX: 0, originY: 0, cellSizeMeters: cellSizeM,
-                    _loggerFactory.CreateLogger<FastPathAudioSim>());
+            StatusText.Text = "Drawing terrain...";
+            var pixels = await Task.Run(() => TerrainPreview.Render(terrain.Pyramid, PREVIEW_SIZE));
 
-            StatusText.Text = "Creating preview image (this can take a minute)...";
-            // Generate preview image path
-            var fileDir = Path.GetDirectoryName(filePath) ?? Environment.CurrentDirectory;
-            var fileName = Path.GetFileNameWithoutExtension(filePath);
-            _previewImagePath = Path.Combine(fileDir, $"{fileName}_preview.jpg");
+            var oldTerrain = _terrain;
+            _terrain = terrain;
+            _fastPathAudioSim = new FastPathAudioSim(terrain.Pyramid, originX: 0, originY: 0,
+                cellSizeMeters: terrain.CellSizeMeters, _loggerFactory.CreateLogger<FastPathAudioSim>());
+            HeightmapImage.Source = TerrainPreview.ToBitmap(pixels, PREVIEW_SIZE);
+            oldTerrain?.Dispose();
 
-            // Create preview if it doesn't exist
-            if (!File.Exists(_previewImagePath))
-            {
-                await Task.Run(() => CreatePreviewImage(_previewImagePath));
-            }
-
-            // Load and display the preview
-            await LoadPreviewImage(_previewImagePath);
-
-            StatusText.Text = $"Heightmap loaded: {HEIGHTMAP_SIZE}x{HEIGHTMAP_SIZE}";
+            StatusText.Text = $"Heightmap loaded: {terrain.Samples}x{terrain.Samples} over {terrain.SizeMeters / 1000} km, " +
+                (files.WaterMapPath != null ? "with water map, " : "no water map, ") +
+                (terrain.Pyramid.OverlayBlockCount > 0 ? $"leveling from {files.LevelingDir}" : "no leveling");
 
             clickCount = 0;
             _sender1Pos = null;
@@ -760,90 +750,25 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
         }
     }
 
-    private void CreatePreviewImage(string outputPath)
+    /// <summary>
+    /// Finds the theater's objects folder, which holds its terrain leveling files.
+    /// </summary>
+    /// <remarks>
+    /// BMS gets this folder from the theater's .tdf file, which we do not read here.
+    /// The installed theaters keep it in TerrData\objects, next to the theater folder.
+    /// For example, TerrData\Korea\NewTerrain\HeightMaps\HeightMap.raw uses TerrData\objects.
+    /// Theaters that share a heightmap can have different objects folders, so this can find the wrong one.
+    /// </remarks>
+    /// <returns>The folder, or null if it does not exist</returns>
+    private static string? FindObjectDir(string heightmapPath)
     {
-        if (_pyramid == null) return;
+        // HeightMap.raw, then HeightMaps, NewTerrain, the theater folder and TerrData
+        string? terrDataDir = heightmapPath;
+        for (int i = 0; i < 4 && terrDataDir != null; i++) terrDataDir = Path.GetDirectoryName(terrDataDir);
+        if (string.IsNullOrEmpty(terrDataDir)) return null;
 
-        int actualWidth  = _pyramid.Width;
-        int actualHeight = _pyramid.Height;
-
-        float minHeight = float.MaxValue;
-        float maxHeight = float.MinValue;
-
-        for (int y = 0; y < actualHeight; y++)
-        {
-            for (int x = 0; x < actualWidth; x++)
-            {
-                float h = (float)(_pyramid.SampleNativeFeet(x, y) * HeightPyramid.FeetToMeters);
-                if (h < -12) h = -12;
-                if (h < minHeight) minHeight = h;
-                if (h > maxHeight) maxHeight = h;
-            }
-        }
-
-        float range = maxHeight - minHeight;
-        if (range == 0) range = 1;
-
-        using var bitmap = new SKBitmap(PREVIEW_SIZE, PREVIEW_SIZE, SKColorType.Rgba8888, SKAlphaType.Opaque);
-        IntPtr pixelsAddr = bitmap.GetPixels();
-        unsafe
-        {
-            uint* pixels = (uint*)pixelsAddr.ToPointer();
-            for (int py = 0; py < PREVIEW_SIZE; py++)
-            {
-                for (int px = 0; px < PREVIEW_SIZE; px++)
-                {
-                    int sx = (int)(px * (actualWidth  - 1) / (float)(PREVIEW_SIZE - 1));
-                    int sy = (int)(py * (actualHeight - 1) / (float)(PREVIEW_SIZE - 1));
-                    float height = (float)(_pyramid.SampleNativeFeet(sx, sy) * HeightPyramid.FeetToMeters);
-                    float normalized = 1.0f - (height - minHeight) / range;
-                    SKColor color = GetHeightColor(normalized);
-                    pixels[py * PREVIEW_SIZE + px] = (uint)color;
-                }
-            }
-        }
-
-        using var image = SKImage.FromBitmap(bitmap);
-        using var data = image.Encode(SKEncodedImageFormat.Jpeg, 90);
-        using var stream = File.OpenWrite(outputPath);
-        data.SaveTo(stream);
-    }
-
-    private SKColor GetHeightColor(float value)
-    {
-        // Create a color gradient from low to high elevation
-        // Blue (0) -> Cyan -> Green -> Yellow -> Red (1)
-        value = Math.Clamp(value, 0, 1);
-        byte r, g, b;
-
-        if (value < 0.25f)
-        {
-            float t = value / 0.25f;
-            r = 0; g = (byte)(255 * t); b = 255;
-        }
-        else if (value < 0.5f)
-        {
-            float t = (value - 0.25f) / 0.25f;
-            r = 0; g = (byte)(255 - 55 * t); b = (byte)(255 * (1 - t));
-        }
-        else if (value < 0.75f)
-        {
-            float t = (value - 0.5f) / 0.25f;
-            r = (byte)(255 * t); g = (byte)(200 + 55 * t); b = 0;
-        }
-        else
-        {
-            float t = (value - 0.75f) / 0.25f;
-            r = 255; g = (byte)(255 * (1 - t)); b = 0;
-        }
-
-        return new SKColor(r, g, b);
-    }
-
-    private async Task LoadPreviewImage(string path)
-    {
-        await using var stream = File.OpenRead(path);
-        HeightmapImage.Source = new Bitmap(stream);
+        string objectDir = TheaterTerrainFiles.FindPath(terrDataDir, "objects");
+        return Directory.Exists(objectDir) ? objectDir : null;
     }
 
     private void UpdateParameters()

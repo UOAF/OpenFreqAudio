@@ -60,6 +60,10 @@ namespace OpenFreqAudio
         // Zero when the first Fresnel zone was proven clear, or the path was too short to profile.
         public float TerrainLossDb;
 
+        // Two-ray gain (dB, <= 0) from the reflection off water. Also already folded into ReceivedDb.
+        // Null when the path has no water reflection.
+        public float? WaterReflectionDb;
+
         public int RadioFrequencyKHz;
 
         // Tune offset of the radio in parts per million.
@@ -70,7 +74,7 @@ namespace OpenFreqAudio
 
         public override string ToString()
         {
-            return $"ReceivedDb: {ReceivedDb}, ReceivedSnrDb: {ReceivedSnrDb}, FreeSpaceLossDb: {FreeSpaceLossDb}, TerrainLossDb: {TerrainLossDb}, TuneOffsetPPM: {TuneOffsetPPM}";
+            return $"ReceivedDb: {ReceivedDb}, ReceivedSnrDb: {ReceivedSnrDb}, FreeSpaceLossDb: {FreeSpaceLossDb}, TerrainLossDb: {TerrainLossDb}, WaterReflectionDb: {WaterReflectionDb}, TuneOffsetPPM: {TuneOffsetPPM}";
         }
     }
 
@@ -158,14 +162,37 @@ namespace OpenFreqAudio
         // by averaging out peaks, when peak height is exactly what we want!
         public double SampleElevation(double xMeters, double yMeters)
         {
-            // Convert world coordinates → DEM pixel coordinates
+            var (col, row) = ToCell(xMeters, yMeters);
+            return pyramid.SampleNativeFeet(col, row) * FT_TO_M;
+        }
+
+        /// <summary>
+        /// Tells if the given location is water (the sea, a lake, a river, or a lagoon),
+        /// and gives the height of the water surface.
+        /// </summary>
+        /// <param name="surfaceMeters">The height of the water surface, or 0 if the location is not water</param>
+        public bool TryGetWaterSurface(double xMeters, double yMeters, out double surfaceMeters)
+        {
+            var (col, row) = ToCell(xMeters, yMeters);
+            bool isWater = pyramid.TryGetWaterSurface(col, row, out short surfaceFeet);
+            surfaceMeters = surfaceFeet * FT_TO_M;
+            return isWater;
+        }
+
+        /// <summary>Tells if the given location is water.</summary>
+        /// <seealso cref="TryGetWaterSurface"/>
+        public bool IsWater(double xMeters, double yMeters)
+        {
+            var (col, row) = ToCell(xMeters, yMeters);
+            return pyramid.IsWater(col, row);
+        }
+
+        // Convert world coordinates → the nearest DEM pixel
+        private (int col, int row) ToCell(double xMeters, double yMeters)
+        {
             double gx = (xMeters - originX) / cellSizeMeters;
             double gy = (yMeters - originY) / cellSizeMeters;
-
-            int col = (int)Math.Round(gx);
-            int row = (int)Math.Round(gy);
-
-            return pyramid.SampleNativeFeet(col, row) * FT_TO_M;
+            return ((int)Math.Round(gx), (int)Math.Round(gy));
         }
 
         // Free-space path loss (dB)
@@ -294,14 +321,14 @@ namespace OpenFreqAudio
             // Wavelength (used by the two-ray model and the delta-Bullington diffraction below).
             double wavelength = SpeedOfLight / freqHz;
 
-            // **Two-Ray (Sea) Reflection**
+            // **Two-Ray (Water) Reflection**
             // The simplest multipath model - a ray from TX -> RX,
             // and one bouncing off of the Earth and coming back up to the receiver.
-            // Only apply this over the sea - assume the ground is mostly diffuse,
+            // Only apply this over water - assume the ground is mostly diffuse,
             // scattering the waves that bounce off of it.
-            // Only apply this model when the specular midpoint (where the waves would bounce)
-            // is over water.
-            // (BMS marks ocean tiles with negative elevation.)
+            // Only apply this model when the specular point (where the waves would bounce)
+            // is over water: the sea, a lake, a river, or a lagoon, at any surface height.
+            // Antenna heights are measured from that water's surface.
             // Reflection strength is set by the surface around that bounce point.
             //
             // TODO: Model a weak ground reflection too.
@@ -312,96 +339,86 @@ namespace OpenFreqAudio
             // A first stab might scale R by a land coefficient
             // (though modeling terrain roughness from BMS theater data would be a fun challenge).
             double twoRayDb = 0.0;
-            double txTop = Math.Max(0.0, txAltVal);
-            double rxTop = Math.Max(0.0, rxAltVal);
-            if (txTop + rxTop > 0.0 && dist2D > 1.0)
+            if (dist2D > 1.0 && TryFindWaterReflection(txXVal, txYVal, txAltVal, rxXVal, rxYVal, rxAltVal,
+                    out double txTop, out double rxTop, out double specX, out double specY))
             {
+                // Sea values. Lakes, rivers and lagoons use them too, for now.
                 const double seaR0 = 0.95;           // baseline seawater reflection magnitude
                 const double sigmaSeaDefault = 0.25; // sea-surface rms roughness (m), moderate swell
 
                 double R_eff = effectiveEarthRadius;
-                double theta = dist2D / R_eff;       // central surface angle (horizontal arc)
 
-                // Specular point for unequal antenna heights: flat-earth proportional split
-                // (phi = theta·txTop/(txTop+rxTop)) — exact for a flat earth, good at grazing.
-                double specFrac = txTop / (txTop + rxTop);
-                double phi = theta * specFrac;
-                double specX = txXVal + specFrac * (rxXVal - txXVal);
-                double specY = txYVal + specFrac * (rxYVal - txYVal);
+                // Curved-earth law-of-cosines geometry: specular path-length excess,
+                // reflected legs L1/L2, and the grazing-angle sine.
+                var (delta, L1, L2, sinPsi) = TwoRaySpecularGeometry(txTop, rxTop, dist2D, R_eff);
 
-                // Gate: only reflect when the bounce point itself is over water.
-                if (SampleElevation(specX, specY) < 0.0)
+                // Ament/Miller-Brown specular roughness factor (power form → amplitude).
+                double roughPow = Math.Exp(-Math.Pow(4.0 * Math.PI * sigmaSeaDefault * sinPsi / wavelength, 2.0));
+                double roughAmp = Math.Sqrt(Math.Max(1e-8, roughPow));
+
+                // Divergence factor: the convex earth spreads the reflected ray, lowering its
+                // amplitude. Full ITU-R P.528-5 §8 eq (59).
+                // This holds at steeper reflection angles, not just grazing ones.
+                // (The classic form from "Propagation of Short Radio Waves" (Kerr, 1951) is its sin²ψ→0 limit).
+                // Rr is the reduced reflected-ray length r1·r2/(r1+r2)
+                // (eqs 57-58, with our exact slant legs L1/L2 in place of D1,2/cosψ)
+                // aa = effective Earth radius.
+                // Replaces the old ad-hoc range fade.
+                double sinPsiSafe = Math.Max(sinPsi, 1e-6);
+                double rr = L1 * L2 / Math.Max(L1 + L2, 1.0);
+                double divTerm2 = 2.0 * rr * (1.0 + sinPsi * sinPsi) / (R_eff * sinPsiSafe);
+                double divTerm3 = 2.0 * rr / R_eff;
+                double divergence = 1.0 / Math.Sqrt(1.0 + divTerm2 + divTerm3 * divTerm3);
+
+                // Local water fraction over the projected first-Fresnel footprint around the
+                // specular point (elongated along the path at grazing) — handles coastlines,
+                // and rivers narrower than the footprint.
+                double f1Spec = Math.Sqrt(wavelength * L1 * L2 / Math.Max(L1 + L2, 1.0));
+                double halfLen = f1Spec / Math.Max(sinPsi, 1e-3);
+                double ux = (rxXVal - txXVal) / dist2D, uy = (rxYVal - txYVal) / dist2D;
+                const int footprintSamples = 7;
+                int waterHits = 0;
+                for (int s = 0; s < footprintSamples; s++)
                 {
-                    // Curved-earth law-of-cosines geometry: specular path-length excess,
-                    // reflected legs L1/L2, and the grazing-angle sine.
-                    var (delta, L1, L2, sinPsi) = TwoRaySpecularGeometry(txTop, rxTop, dist2D, R_eff);
-
-                    // Ament/Miller-Brown specular roughness factor (power form → amplitude).
-                    double roughPow = Math.Exp(-Math.Pow(4.0 * Math.PI * sigmaSeaDefault * sinPsi / wavelength, 2.0));
-                    double roughAmp = Math.Sqrt(Math.Max(1e-8, roughPow));
-
-                    // Divergence factor: the convex earth spreads the reflected ray, lowering its
-                    // amplitude. Full ITU-R P.528-5 §8 eq (59).
-                    // This holds at steeper reflection angles, not just grazing ones.
-                    // (The classic form from "Propagation of Short Radio Waves" (Kerr, 1951) is its sin²ψ→0 limit).
-                    // Rr is the reduced reflected-ray length r1·r2/(r1+r2)
-                    // (eqs 57-58, with our exact slant legs L1/L2 in place of D1,2/cosψ)
-                    // aa = effective Earth radius.
-                    // Replaces the old ad-hoc range fade.
-                    double sinPsiSafe = Math.Max(sinPsi, 1e-6);
-                    double rr = L1 * L2 / Math.Max(L1 + L2, 1.0);
-                    double divTerm2 = 2.0 * rr * (1.0 + sinPsi * sinPsi) / (R_eff * sinPsiSafe);
-                    double divTerm3 = 2.0 * rr / R_eff;
-                    double divergence = 1.0 / Math.Sqrt(1.0 + divTerm2 + divTerm3 * divTerm3);
-
-                    // Local ocean fraction over the projected first-Fresnel footprint around the
-                    // specular point (elongated along the path at grazing) — handles coastlines.
-                    double f1Spec = Math.Sqrt(wavelength * L1 * L2 / Math.Max(L1 + L2, 1.0));
-                    double halfLen = f1Spec / Math.Max(sinPsi, 1e-3);
-                    double ux = (rxXVal - txXVal) / dist2D, uy = (rxYVal - txYVal) / dist2D;
-                    const int footprintSamples = 7;
-                    int oceanHits = 0;
-                    for (int s = 0; s < footprintSamples; s++)
-                    {
-                        double frac = (s - (footprintSamples - 1) / 2.0) / ((footprintSamples - 1) / 2.0);
-                        double off = frac * halfLen;
-                        if (SampleElevation(specX + ux * off, specY + uy * off) < 0.0) oceanHits++;
-                    }
-                    double oceanScale = (double)oceanHits / footprintSamples;
-
-                    // Ray-length factor (ITU-R P.528-5 §8 eq (60)/(61): Fr = min(r0/r12, 1)). The
-                    // reflected ray is longer than the direct ray (r12 = L1+L2; r0 = r12 − delta),
-                    // so it spreads more and arrives weaker: Fr = 1 − delta/(L1+L2). Bites only when
-                    // the direct ray dominates — both terminals high and close (two aircraft).
-                    double rayLengthFactor = Math.Min(1.0 - delta / Math.Max(L1 + L2, 1.0), 1.0);
-
-                    // Effective reflection amplitude (P.528 RTg = Rg·Dv·Fr). Negative: grazing
-                    // seawater inverts phase.
-                    double R = -seaR0 * roughAmp * oceanScale * divergence * rayLengthFactor;
-
-                    // Two-ray interference relative to free-space unit amplitude:
-                    //   |1 + R·exp(jφ)| = sqrt(1 + R² + 2R·cosφ).
-                    // Single evaluation at the centre frequency: averaging over the voice bandwidth
-                    // is a no-op (two-ray coherence bandwidth ≫ a few kHz).
-                    double phiRad = 2.0 * Math.PI * delta / wavelength;
-                    double totalAmp = Math.Sqrt(1.0 + R * R + 2.0 * R * Math.Cos(phiRad));
-                    // Cap at unity (no boost above free space): ITU-R P.528-5 §8 eq (64),
-                    // WRL = min(|1 + R|, 1). P.528 treats the LOS two-ray region as loss-only.
-                    totalAmp = Math.Min(totalAmp, 1.0);
-                    twoRayDb = 20.0 * Math.Log10(Math.Max(1e-12, totalAmp));
-
-                    #if DEBUG
-                    _logger.LogDebug($"Two-Ray Model:");
-                    _logger.LogDebug($"  specFrac={specFrac:F3}, oceanScale={oceanScale:F3}");
-                    _logger.LogDebug($"  delta={delta:F2}m, sinPsi={sinPsi:F4}, divergence={divergence:F3}");
-                    _logger.LogDebug($"  R={R:F4}, twoRayDb={twoRayDb:F2} dB");
-                    #endif
+                    double frac = (s - (footprintSamples - 1) / 2.0) / ((footprintSamples - 1) / 2.0);
+                    double off = frac * halfLen;
+                    if (IsWater(specX + ux * off, specY + uy * off)) waterHits++;
                 }
+                double waterFraction = (double)waterHits / footprintSamples;
+
+                // Ray-length factor (ITU-R P.528-5 §8 eq (60)/(61): Fr = min(r0/r12, 1)). The
+                // reflected ray is longer than the direct ray (r12 = L1+L2; r0 = r12 − delta),
+                // so it spreads more and arrives weaker: Fr = 1 − delta/(L1+L2). Bites only when
+                // the direct ray dominates — both terminals high and close (two aircraft).
+                double rayLengthFactor = Math.Min(1.0 - delta / Math.Max(L1 + L2, 1.0), 1.0);
+
+                // Effective reflection amplitude (P.528 RTg = Rg·Dv·Fr). Negative: grazing
+                // seawater inverts phase.
+                double R = -seaR0 * roughAmp * waterFraction * divergence * rayLengthFactor;
+
+                // Two-ray interference relative to free-space unit amplitude:
+                //   |1 + R·exp(jφ)| = sqrt(1 + R² + 2R·cosφ).
+                // Single evaluation at the centre frequency: averaging over the voice bandwidth
+                // is a no-op (two-ray coherence bandwidth ≫ a few kHz).
+                double phiRad = 2.0 * Math.PI * delta / wavelength;
+                double totalAmp = Math.Sqrt(1.0 + R * R + 2.0 * R * Math.Cos(phiRad));
+                // Cap at unity (no boost above free space): ITU-R P.528-5 §8 eq (64),
+                // WRL = min(|1 + R|, 1). P.528 treats the LOS two-ray region as loss-only.
+                totalAmp = Math.Min(totalAmp, 1.0);
+                twoRayDb = 20.0 * Math.Log10(Math.Max(1e-12, totalAmp));
+                ap.WaterReflectionDb = (float)twoRayDb;
+
+                #if DEBUG
+                _logger.LogDebug($"Two-Ray Model:");
+                _logger.LogDebug($"  specFrac={txTop / (txTop + rxTop):F3}, waterFraction={waterFraction:F3}");
+                _logger.LogDebug($"  delta={delta:F2}m, sinPsi={sinPsi:F4}, divergence={divergence:F3}");
+                _logger.LogDebug($"  R={R:F4}, twoRayDb={twoRayDb:F2} dB");
+                #endif
             }
 
             // twoRayDb ≤ 0: loss-only after the unity cap (P.528 eq 64) — a destructive null
             // subtracts, constructive interference is capped at free space. Applied before terrain
-            // so an over-sea path already in a null still accumulates terrain loss on top.
+            // so an over-water path already in a null still accumulates terrain loss on top.
             ap.ReceivedDb += (float)twoRayDb;
 
             // Doppler shift
@@ -431,6 +448,47 @@ namespace OpenFreqAudio
             ap.ReceivedSnrDb = ap.ReceivedDb - (float)rxSensitivity;
             SetTerrainProfile(ap, profile, includeTerrainProfile);
             return ap;
+        }
+
+        /// <summary>
+        /// Finds where a two-ray reflection bounces, if it bounces off water.
+        /// </summary>
+        /// <remarks>
+        /// We first find the specular point with antenna heights above 0 m.
+        /// If that point is water with its surface at Hw (a lake at 300 m, or a lagoon below 0 m),
+        /// we measure the heights from Hw instead, and find the specular point again.
+        /// For water at 0 m, this is the same as measuring from 0 m.
+        /// </remarks>
+        /// <param name="txTop">TX antenna height above the water surface, in meters</param>
+        /// <param name="rxTop">RX antenna height above the water surface, in meters</param>
+        /// <param name="specX">X of the specular point, in meters</param>
+        /// <param name="specY">Y of the specular point, in meters</param>
+        private bool TryFindWaterReflection(
+            double txX, double txY, double txAltMsl, double rxX, double rxY, double rxAltMsl,
+            out double txTop, out double rxTop, out double specX, out double specY)
+        {
+            txTop = Math.Max(0.0, txAltMsl);
+            rxTop = Math.Max(0.0, rxAltMsl);
+            (specX, specY) = (txX, txY);
+            if (txTop + rxTop <= 0.0) return false;
+
+            (specX, specY) = SpecularPoint(txTop, rxTop);
+            if (!TryGetWaterSurface(specX, specY, out double surface)) return false;
+            if (surface == 0.0) return true;
+
+            txTop = Math.Max(0.0, txAltMsl - surface);
+            rxTop = Math.Max(0.0, rxAltMsl - surface);
+            if (txTop + rxTop <= 0.0) return false;
+            (specX, specY) = SpecularPoint(txTop, rxTop);
+            return IsWater(specX, specY);
+
+            // Specular point for unequal antenna heights: flat-earth proportional split
+            // (phi = theta·txTop/(txTop+rxTop)) — exact for a flat earth, good at grazing.
+            (double x, double y) SpecularPoint(double txHeight, double rxHeight)
+            {
+                double specFrac = txHeight / (txHeight + rxHeight);
+                return (txX + specFrac * (rxX - txX), txY + specFrac * (rxY - txY));
+            }
         }
 
         /// <summary>

@@ -71,7 +71,7 @@ namespace OpenFreqAudio.Tests
             Assert.InRange(FastPathAudioSim.CalculateKAvg(txAlt, rxAlt), 1.12, 1.125);
 
             const double cell = 100.0;
-            using var h = new TerrainHarness(1200, 4, _ => -10.0, cell); // all ocean
+            using var h = new TerrainHarness(1200, 4, _ => -10.0, cell, waterMetersByCol: _ => 0.0); // all sea
             const double txX = 5000.0, y = 150.0;
             double rxX = txX + Math.Sqrt(102900.0 * 102900.0 - (rxAlt - txAlt) * (rxAlt - txAlt));
 
