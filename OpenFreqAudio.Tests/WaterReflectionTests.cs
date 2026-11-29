@@ -42,7 +42,7 @@ namespace OpenFreqAudio.Tests
         {
             var ap = Calculate(h, surfaceMeters);
             Assert.Equal(0f, ap.TerrainLossDb);
-            double gain = ap.ReceivedDb - (TxPowerDbm - ap.FreeSpaceLossDb);
+            double gain = ap.ReceivedDb - (TxPowerDbm - FastPathAudioSim.SystemLossDb - ap.FreeSpaceLossDb);
             Assert.Equal(gain, ap.WaterReflectionDb ?? 0.0, 3);
             return gain;
         }

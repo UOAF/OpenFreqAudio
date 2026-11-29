@@ -39,9 +39,9 @@ public class RadioPlayback : IDisposable
     // separate from the AGC and about ten times slower.
     //
     // The AGC needs a fast attack, but this makes it a peak tracker,
-    // and VHF background noise is impulsive — along with a constnat Gaussian "hiss"
-    // from thermal noise, it has a crackle that comes from Poisson-distributed spikes,
-    // both man-made and cosmic. (See BackgroundNoiseGenerator for more details.)
+    // and VHF background noise is impulsive — along with a constant Gaussian "hiss"
+    // from the receiver and from cosmic noise, it has a crackle that comes from
+    // Poisson-distributed spikes of man-made noise. (See BackgroundNoiseGenerator for more details.)
     // Driving the gate from the AGC therefore lets these sudden peaks break squelch even
     // with nobody transmitting. Their short duration (~125 us based on the passband) means
     // they're too fast for AGC to respond, which makes them quite loud as well.
@@ -182,6 +182,9 @@ public class RadioPlayback : IDisposable
         /// <summary>Squelch threshold: 0 = always open (hear noise), 1 = normal gate (only signals break squelch).</summary>
         public float SquelchLevel { get; set; } = 1.0f;
         public bool WasSquelchOpen { get; set; }
+
+        /// <summary>The receiver's noise figure, which sets how much of the noise is Gaussian.</summary>
+        public double NoiseFigureDb { get; set; } = ExternalNoise.DefaultNoiseFigureDb;
 
         public BackgroundNoiseGenerator? NoiseGenerator { get; set; }
 
@@ -913,8 +916,9 @@ public class RadioPlayback : IDisposable
 
             if (slot.NoiseGenerator == null)
             {
-                slot.NoiseGenerator = new BackgroundNoiseGenerator(SampleRate, frequencyKHz);
-                _logger.LogInformation("TuneFrequency {Frequency:F3} MHz", frequencyKHz / 1000.0);
+                slot.NoiseGenerator = new BackgroundNoiseGenerator(SampleRate, frequencyKHz, slot.NoiseFigureDb);
+                _logger.LogInformation("TuneFrequency {Frequency:F3} MHz, NF {NoiseFigureDb:F1} dB",
+                    frequencyKHz / 1000.0, slot.NoiseFigureDb);
             }
 
             slot.IsTuned = true;
@@ -942,6 +946,27 @@ public class RadioPlayback : IDisposable
                 _slots[key] = slot;
             }
             slot.SquelchLevel = squelchLevel;
+        }
+    }
+
+    public void SetNoiseFigure(int frequencyKHz, Guid slotId, double noiseFigureDb)
+    {
+        lock (_lock)
+        {
+            var key = (frequencyKHz, slotId);
+            if (!_slots.TryGetValue(key, out var slot))
+            {
+                slot = new RadioConfig { SlotId = slotId };
+                _slots[key] = slot;
+            }
+
+            if (slot.NoiseFigureDb == noiseFigureDb) return;
+            slot.NoiseFigureDb = noiseFigureDb;
+
+            // The DSP thread reads the generator without the lock, so replace it in one
+            // reference write instead of changing the one that it uses.
+            if (slot.NoiseGenerator != null)
+                slot.NoiseGenerator = new BackgroundNoiseGenerator(SampleRate, frequencyKHz, noiseFigureDb);
         }
     }
 

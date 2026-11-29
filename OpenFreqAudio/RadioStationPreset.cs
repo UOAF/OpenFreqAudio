@@ -10,13 +10,16 @@ public class RadioStationPreset
     public string? Category { get; set; }
     public double AntennaElevation_m { get; set; }
 
-    // VHF-specific parameters
-    public double TxPower_VHF_W { get; set; }
-    public double RxSensitivity_VHF_dBm { get; set; }
+    /// <summary>The transmitter's carrier power, for both bands</summary>
+    public double TxPower_W { get; set; }
 
-    // UHF-specific parameters
-    public double TxPower_UHF_W { get; set; }
-    public double RxSensitivity_UHF_dBm { get; set; }
+    /// <summary>
+    /// The receiver's noise figure (NF), at its input connector, for both bands.
+    /// <see cref="ExternalNoise"/> adds the feeder and the external noise to get the noise floor.
+    /// The values are typical engineering values, because few datasheets give an NF.
+    /// A datasheet sensitivity is not a noise floor. For AM it is about 18 dB above the floor.
+    /// </summary>
+    public double NoiseFigure_dB { get; set; }
 
     // Frequency stability (parts per million)
     public double MinPpm { get; set; }
@@ -34,8 +37,7 @@ public class RadioStationPreset
     { }
 
     public RadioStationPreset(string name, string category, double antennaElevation,
-        double txPowerVhf, double rxSensitivityVhf,
-        double txPowerUhf, double rxSensitivityUhf,
+        double txPower, double noiseFigure,
         double minPpm, double maxPpm,
         AmbientNoiseType ambientNoiseType,
         string description)
@@ -43,10 +45,8 @@ public class RadioStationPreset
         Name = name;
         Category = category;
         AntennaElevation_m = antennaElevation;
-        TxPower_VHF_W = txPowerVhf;
-        RxSensitivity_VHF_dBm = rxSensitivityVhf;
-        TxPower_UHF_W = txPowerUhf;
-        RxSensitivity_UHF_dBm = rxSensitivityUhf;
+        TxPower_W = txPower;
+        NoiseFigure_dB = noiseFigure;
         MinPpm = minPpm;
         MaxPpm = maxPpm;
         AmbientNoiseType = ambientNoiseType;
@@ -59,11 +59,6 @@ public class RadioStationPreset
     }
 
     public override int GetHashCode() => Name?.GetHashCode() ?? 0;
-
-    public static bool IsVHF(int frequencyKhz)
-    {
-        return frequencyKhz < 200000; // 200 MHz = 200000 kHz
-    }
 }
 
 public static class RadioStationPresets
@@ -76,10 +71,11 @@ public static class RadioStationPresets
         name: "AWACS",
         category: "Airborne",
         antennaElevation: 3.0,
-        txPowerVhf: 50.0, // High power VHF for long-range C2
-        rxSensitivityVhf: -110.0,
-        txPowerUhf: 25.0, // Lower UHF power
-        rxSensitivityUhf: -107.0,
+        // Airborne UHF AM radios give 10-15 W
+        // AWACS gets its range from its height: at 10 W,
+        // two aircraft at altitude reach the radio horizon with about 20 dB C/N.
+        txPower: 10.0,
+        noiseFigure: 10.0, // All aircraft: no data separates the aircraft types
         minPpm: 0.1, // Exceptional stability - military OCXO
         maxPpm: 0.5,
         ambientNoiseType: AmbientNoiseType.Stationary, // We dont want the engine whine there, stationary sounds better for that case
@@ -90,10 +86,8 @@ public static class RadioStationPresets
         name: "F-16 Fighting Falcon",
         category: "Airborne",
         antennaElevation: 2.0,
-        txPowerVhf: 10.0, // AN/ARC-210: 10W VHF
-        rxSensitivityVhf: -110.0,
-        txPowerUhf: 10.0, // AN/ARC-210: 10W UHF AM
-        rxSensitivityUhf: -107.0,
+        txPower: 10.0, // AN/ARC-210: 10 W AM
+        noiseFigure: 10.0,
         minPpm: 0.1, // Modern OCXO in AN/ARC-210
         maxPpm: 0.5,
         ambientNoiseType: AmbientNoiseType.AirF16,
@@ -104,10 +98,8 @@ public static class RadioStationPresets
         name: "F-15 Eagle",
         category: "Airborne",
         antennaElevation: 2.5,
-        txPowerVhf: 10.0, // AN/ARC-186: 10W VHF AM/FM, 30–174.975 MHz
-        rxSensitivityVhf: -110.0,
-        txPowerUhf: 10.0, // AN/ARC-164: 10W UHF AM, 225–399.975 MHz
-        rxSensitivityUhf: -107.0,
+        txPower: 10.0, // AN/ARC-186 (VHF) and AN/ARC-164 (UHF): 10 W AM
+        noiseFigure: 10.0,
         minPpm: 0.5, // Crystal oscillator in ARC-164, less stable than ARC-210 OCXO
         maxPpm: 2.0,
         ambientNoiseType: AmbientNoiseType.AirF15,
@@ -118,10 +110,8 @@ public static class RadioStationPresets
         name: "Fighter Aircraft",
         category: "Airborne",
         antennaElevation: 2.0,
-        txPowerVhf: 10.0,
-        rxSensitivityVhf: -108.0,
-        txPowerUhf: 10.0,
-        rxSensitivityUhf: -105.0,
+        txPower: 10.0,
+        noiseFigure: 10.0,
         minPpm: 0.5,
         maxPpm: 2.0,
         ambientNoiseType: AmbientNoiseType.AirGeneric,
@@ -132,10 +122,8 @@ public static class RadioStationPresets
         name: "Tanker Aircraft",
         category: "Airborne",
         antennaElevation: 2.5,
-        txPowerVhf: 10.0,
-        rxSensitivityVhf: -110.0,
-        txPowerUhf: 10.0,
-        rxSensitivityUhf: -107.0,
+        txPower: 10.0,
+        noiseFigure: 10.0,
         minPpm: 0.5, // Good quality TCXO
         maxPpm: 2.0,
         ambientNoiseType: AmbientNoiseType.AirGeneric,
@@ -146,10 +134,8 @@ public static class RadioStationPresets
         name: "Transport Aircraft",
         category: "Airborne",
         antennaElevation: 2.5,
-        txPowerVhf: 10.0,
-        rxSensitivityVhf: -107.0,
-        txPowerUhf: 10.0,
-        rxSensitivityUhf: -105.0,
+        txPower: 10.0,
+        noiseFigure: 10.0,
         minPpm: 0.5, // Standard military TCXO
         maxPpm: 2.0,
         ambientNoiseType: AmbientNoiseType.AirGeneric,
@@ -160,10 +146,8 @@ public static class RadioStationPresets
         name: "Helicopter",
         category: "Airborne",
         antennaElevation: 1.5,
-        txPowerVhf: 10.0,
-        rxSensitivityVhf: -107.0,
-        txPowerUhf: 10.0,
-        rxSensitivityUhf: -105.0,
+        txPower: 10.0,
+        noiseFigure: 10.0,
         minPpm: 1.0, // More vibration, temperature variation
         maxPpm: 3.0,
         ambientNoiseType: AmbientNoiseType.AirGeneric,
@@ -178,10 +162,8 @@ public static class RadioStationPresets
         name: "GCI Station (Low Tower)",
         category: "Ground Military",
         antennaElevation: 50.0,
-        txPowerVhf: 150.0, // High power VHF
-        rxSensitivityVhf: -118.0, 
-        txPowerUhf: 100.0, // Lower UHF power
-        rxSensitivityUhf: -115.0,
+        txPower: 100.0, // Assumes an external amplifier. A ground-to-air set (GRC-171) gives about 20 W.
+        noiseFigure: 5.0, // A fixed site can use a low-noise preamplifier
         minPpm: 0.5, // Fixed installation, climate controlled
         maxPpm: 2.0,
         ambientNoiseType: AmbientNoiseType.Stationary,
@@ -192,10 +174,8 @@ public static class RadioStationPresets
         name: "GCI Station (High Tower)",
         category: "Ground Military",
         antennaElevation: 100.0,
-        txPowerVhf: 150.0,
-        rxSensitivityVhf: -118.0,
-        txPowerUhf: 100.0,
-        rxSensitivityUhf: -115.0,
+        txPower: 100.0,
+        noiseFigure: 5.0,
         minPpm: 0.1, // Best ground infrastructure, OCXO
         maxPpm: 0.5,
         ambientNoiseType: AmbientNoiseType.Stationary,
@@ -206,10 +186,8 @@ public static class RadioStationPresets
         name: "FACC",
         category: "Ground Military",
         antennaElevation: 10.0,
-        txPowerVhf: 50.0, // Medium power VHF
-        rxSensitivityVhf: -113.0,
-        txPowerUhf: 30.0, // Medium power UHF
-        rxSensitivityUhf: -110.0,
+        txPower: 30.0, // Medium power
+        noiseFigure: 7.0, // An estimate, between a fixed site and a manpack
         minPpm: 1.0, // Field-deployable, less stable than fixed
         maxPpm: 4.0,
         ambientNoiseType: AmbientNoiseType.Stationary,
@@ -220,10 +198,8 @@ public static class RadioStationPresets
         name: "FACC (Extended Mast)",
         category: "Ground Military",
         antennaElevation: 20.0,
-        txPowerVhf: 50.0,
-        rxSensitivityVhf: -113.0,
-        txPowerUhf: 30.0,
-        rxSensitivityUhf: -110.0,
+        txPower: 30.0,
+        noiseFigure: 7.0,
         minPpm: 0.5, // Better equipment for extended ops
         maxPpm: 2.0,
         ambientNoiseType: AmbientNoiseType.Stationary,
@@ -234,10 +210,8 @@ public static class RadioStationPresets
         name: "Ground FAC",
         category: "Ground Military",
         antennaElevation: 2.0,
-        txPowerVhf: 5.0, // Handheld low power
-        rxSensitivityVhf: -113.0, // PRC-152
-        txPowerUhf: 5.0,
-        rxSensitivityUhf: -110.0,
+        txPower: 5.0, // Handheld low power
+        noiseFigure: 8.0, // An estimate for manpack and vehicle radios
         minPpm: 2.0, // Handheld, temperature extremes, battery variation
         maxPpm: 10.0,
         ambientNoiseType: AmbientNoiseType.Ground, // Make it a bit more messy
@@ -248,10 +222,8 @@ public static class RadioStationPresets
         name: "JTAC",
         category: "Ground Military",
         antennaElevation: 2.0,
-        txPowerVhf: 5.0,
-        rxSensitivityVhf: -113.0,
-        txPowerUhf: 5.0,
-        rxSensitivityUhf: -110.0,
+        txPower: 5.0,
+        noiseFigure: 8.0,
         minPpm: 2.0, // Field tactical radio, environmental stress
         maxPpm: 10.0,
         ambientNoiseType: AmbientNoiseType.Ground, // Make it a bit more messy
@@ -262,10 +234,8 @@ public static class RadioStationPresets
         name: "Tactical Vehicle",
         category: "Ground Military",
         antennaElevation: 3.5,
-        txPowerVhf: 20.0, // Vehicle-mounted medium power
-        rxSensitivityVhf: -113.0,
-        txPowerUhf: 20.0,
-        rxSensitivityUhf: -110.0,
+        txPower: 20.0, // Vehicle-mounted medium power
+        noiseFigure: 8.0,
         minPpm: 1.0, // Vehicle-mounted, some vibration
         maxPpm: 5.0,
         ambientNoiseType: AmbientNoiseType.Ground,
@@ -280,10 +250,8 @@ public static class RadioStationPresets
         name: "ATC Tower (Small)",
         category: "Civilian",
         antennaElevation: 30.0,
-        txPowerVhf: 25.0, // Standard civilian VHF
-        rxSensitivityVhf: -100.0,
-        txPowerUhf: 25.0,
-        rxSensitivityUhf: -97.0,
+        txPower: 25.0, // Standard civilian VHF
+        noiseFigure: 6.0, // A modern fixed civil ground receiver
         minPpm: 2.0, // Budget equipment, standard TCXO
         maxPpm: 5.0,
         ambientNoiseType: AmbientNoiseType.Stationary,
@@ -294,10 +262,8 @@ public static class RadioStationPresets
         name: "ATC Tower (Major)",
         category: "Civilian",
         antennaElevation: 100.0,
-        txPowerVhf: 25.0,
-        rxSensitivityVhf: -100.0,
-        txPowerUhf: 25.0,
-        rxSensitivityUhf: -97.0,
+        txPower: 25.0,
+        noiseFigure: 6.0,
         minPpm: 1.0, // Well-maintained, quality equipment
         maxPpm: 3.0,
         ambientNoiseType: AmbientNoiseType.Stationary,
@@ -308,10 +274,8 @@ public static class RadioStationPresets
         name: "UNICOM",
         category: "Civilian",
         antennaElevation: 15.0,
-        txPowerVhf: 10.0, // Low power
-        rxSensitivityVhf: -95.0, // Basic receiver
-        txPowerUhf: 10.0,
-        rxSensitivityUhf: -92.0,
+        txPower: 10.0, // Low power
+        noiseFigure: 10.0, // An estimate for basic equipment
         minPpm: 5.0, // Basic/older equipment, minimal maintenance
         maxPpm: 15.0,
         ambientNoiseType: AmbientNoiseType.Stationary,
@@ -322,10 +286,8 @@ public static class RadioStationPresets
         name: "Flight Service Station",
         category: "Civilian",
         antennaElevation: 40.0,
-        txPowerVhf: 50.0,
-        rxSensitivityVhf: -100.0,
-        txPowerUhf: 50.0,
-        rxSensitivityUhf: -97.0,
+        txPower: 50.0,
+        noiseFigure: 6.0,
         minPpm: 1.0, // Professional service, maintained equipment
         maxPpm: 4.0,
         ambientNoiseType: AmbientNoiseType.Stationary,
@@ -349,6 +311,10 @@ public static class RadioStationPresets
         ATC_Small, ATC_Major, UNICOM, FlightService
     ];
     
+    /// <summary>The preset with this name, or null if no preset has it</summary>
+    public static RadioStationPreset? FindByName(string? name) =>
+        AllPresets.FirstOrDefault(p => p.Name == name);
+
     public static RadioStationPreset GetPresetByBmsAircraftNctr(string? aircraftNctr)
     {
         return aircraftNctr switch

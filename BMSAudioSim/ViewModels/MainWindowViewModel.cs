@@ -14,7 +14,7 @@ public class MainWindowViewModel : ReactiveObject
     private int _rxAltitude = 0;
 
     private int _txWatts = 40;
-    private int _rxDbm = -105;
+    private int _rxNoiseFigureDb = (int)ExternalNoise.DefaultNoiseFigureDb;
 
     private int _frequencyKhz = 513750; // default UHF
 
@@ -78,10 +78,10 @@ public class MainWindowViewModel : ReactiveObject
         set => this.RaiseAndSetIfChanged(ref _txWatts, value);
     }
     
-    public int RxDbm
+    public int RxNoiseFigureDb
     {
-        get => _rxDbm;
-        set => this.RaiseAndSetIfChanged(ref _rxDbm, value);
+        get => _rxNoiseFigureDb;
+        set => this.RaiseAndSetIfChanged(ref _rxNoiseFigureDb, value);
     }
 
     public int FrequencyKhz

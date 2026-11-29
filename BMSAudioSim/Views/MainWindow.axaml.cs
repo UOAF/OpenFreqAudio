@@ -778,6 +778,8 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
 
         Debug.Assert(ViewModel != null, nameof(ViewModel) + " != null");
 
+        double noiseFloorDbm = ExternalNoise.NoiseFloorDbm(ViewModel.FrequencyKhz, ViewModel.RxNoiseFigureDb);
+
         // Path 1: Sender1 -> Receiver
         var audioParams1 = _fastPathAudioSim.CalculateAudioParams(
             _fastPathAudioSim.PixelsToMeters(_sender1Pos.Value.x),
@@ -789,7 +791,7 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
             ViewModel.FrequencyKhz,
             ViewModel.Ppm1,
             ViewModel.TxWatts,
-            ViewModel.RxDbm,
+            noiseFloorDbm,
             true, 
             txVelocity: _sender1Vel, 
             rxVelocity: _receiverVel
@@ -806,7 +808,7 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
             ViewModel.FrequencyKhz,
             ViewModel.Ppm2,
             ViewModel.TxWatts,
-            ViewModel.RxDbm,
+            noiseFloorDbm,
             true,
             txVelocity: _sender2Vel,
             rxVelocity: _receiverVel);
@@ -822,6 +824,7 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
         _signal1Params = audioParams1;
         _signal2Params = audioParams2;
 
+        _radioPlayback.SetNoiseFigure(ViewModel.FrequencyKhz, radioSlotId, ViewModel.RxNoiseFigureDb);
         _radioPlayback.TuneFrequency(ViewModel.FrequencyKhz, radioSlotId);
         _radioPlayback.SetSquelchLevel(ViewModel.FrequencyKhz, radioSlotId, ViewModel.Squelch);
 

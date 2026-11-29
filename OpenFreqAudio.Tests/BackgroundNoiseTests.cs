@@ -6,9 +6,20 @@ namespace OpenFreqAudio.Tests
     /// Campbell's theorem for the impulsive kurtosis — so they check the model rather
     /// than just pinning current behaviour. The derivations they check are written
     /// out in the doc comments on <see cref="BackgroundNoiseGenerator"/>.
+    ///
+    /// The generators here use <see cref="OldSplit"/>, so these tests keep the noise that
+    /// they were written and measured against.
     /// </summary>
     public class BackgroundNoiseTests
     {
+        /// <summary>
+        /// The Gaussian and impulsive split from before <see cref="ExternalNoise"/>: external noise
+        /// 4 times the receiver noise at 120 MHz, falling as f^-2.77. That is 77% impulsive at
+        /// 127 MHz, 34% at 251 MHz, and 1.5% at 900 MHz.
+        /// </summary>
+        internal static ExternalNoise.NoiseFactors OldSplit(int freqKhz) =>
+            new(Gaussian: 1.0, Impulsive: 4.0 * Math.Pow(freqKhz / 120000.0, -2.77));
+
         private const int Fs = 48000;
         private const int VhfKhz = 127000;
         private const int UhfKhz = 251000;
@@ -19,7 +30,7 @@ namespace OpenFreqAudio.Tests
 
         private static (double[] i, double[] q) Draw(int freqKhz, int seed)
         {
-            var gen = new BackgroundNoiseGenerator(Fs, freqKhz, seed);
+            var gen = new BackgroundNoiseGenerator(Fs, freqKhz, OldSplit(freqKhz), seed);
             var i = new double[N];
             var q = new double[N];
             // The IF filter starts from rest; let it settle before we measure.
@@ -91,7 +102,7 @@ namespace OpenFreqAudio.Tests
         private static (double SquelchFloor, double Duty, double BreaksPerSecond)
             RunDetectors(int freqKhz, int seed, int seconds, float gate = 1.0f)
         {
-            var gen = new BackgroundNoiseGenerator(Fs, freqKhz, seed);
+            var gen = new BackgroundNoiseGenerator(Fs, freqKhz, OldSplit(freqKhz), seed);
             var agc = AttackDecayFilter.MakeAttackDecayFilter(
                 RadioPlayback.AgcAttack, RadioPlayback.AgcDecay, Fs);
             var slot = new RadioPlayback.RadioConfig { SquelchLevel = gate };

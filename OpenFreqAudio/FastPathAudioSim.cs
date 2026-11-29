@@ -49,7 +49,8 @@ namespace OpenFreqAudio
         // Decibels of received power (before AGC)
         public float ReceivedDb;
 
-        // SNR compared to the noise floor of the receiver (thermal + noise figure)
+        // C/N: the received power over the receiver's noise floor (ExternalNoise.NoiseFloorDbm),
+        // in the IF bandwidth.
         public float ReceivedSnrDb;
 
         // Free-space path loss (dB, >= 0) over the slant range. Already folded into ReceivedDb;
@@ -88,6 +89,13 @@ namespace OpenFreqAudio
         private const double SpeedOfLight = 299792458.0; // m/s
         private const double FourPi = 12.566370614359172; // 4 * π (precomputed)
         private const double FT_TO_M = HeightPyramid.FeetToMeters; // 0.3048; pyramid stores raw int16 feet
+
+        /// <summary>
+        /// The loss of the transmit feeder (about 2 dB) and of the two antennas (about 1 dB each,
+        /// for average airframe blocking), on the signal.
+        /// The receive feeder is in the noise floor instead (<see cref="ExternalNoise.RxFeederLossDb"/>).
+        /// </summary>
+        public const double SystemLossDb = 4.0;
 
         // Default radio band configurations
         public static List<RadioBandConfig> bandConfigs = new()
@@ -245,7 +253,7 @@ namespace OpenFreqAudio
             int frequencyKhz,
             float ppm = 0.0f,
             double txPowerWatts = 10.0,
-            double? receiverSensitivityDbm = null, // Optional: uses defaults if not provided
+            double? noiseFloorDbm = null, // Optional: uses the floor for a default receiver if not provided
             bool includeTerrainProfile = false,
             bool txAltitudeIsMSL = false,
             bool rxAltitudeIsMSL = false,
@@ -299,12 +307,12 @@ namespace OpenFreqAudio
 
             // No atmospheric absorption: per ITU-R P.676/P.838 it's under ~1 dB even at the radio horizon.
 
-            // Use provided sensitivity or band-based defaults
-            double rxSensitivity = receiverSensitivityDbm ??
-                                   (RadioStationPreset.IsVHF(frequencyKhz) ? -113.0 : -107.0);
+            double noiseFloor = noiseFloorDbm ??
+                                ExternalNoise.NoiseFloorDbm(frequencyKhz, ExternalNoise.DefaultNoiseFigureDb);
 
-            // Received power before terrain effects
-            ap.ReceivedDb = (float)(txPowerDbm - fspl);
+            // Received power before terrain effects, at the input of a lossless receive antenna.
+            // ExternalNoise references the noise floor to the same point.
+            ap.ReceivedDb = (float)(txPowerDbm - SystemLossDb - fspl);
 
             // Sample terrain profile
             var (profile, allClear) = SampleProfile(txXVal, txYVal, rxXVal, rxYVal,
@@ -313,7 +321,7 @@ namespace OpenFreqAudio
             // This should only fire for very short paths, so assume no additional losses.
             if (profile.Count < 2)
             {
-                ap.ReceivedSnrDb = ap.ReceivedDb - (float)rxSensitivity;
+                ap.ReceivedSnrDb = ap.ReceivedDb - (float)noiseFloor;
                 SetTerrainProfile(ap, profile, includeTerrainProfile);
                 return ap;
             }
@@ -445,7 +453,7 @@ namespace OpenFreqAudio
                 ap.TerrainLossDb = (float)DeltaBullington.Loss(profile, txAltVal, rxAltVal, wavelength, effectiveEarthRadius);
                 ap.ReceivedDb -= ap.TerrainLossDb;
             }
-            ap.ReceivedSnrDb = ap.ReceivedDb - (float)rxSensitivity;
+            ap.ReceivedSnrDb = ap.ReceivedDb - (float)noiseFloor;
             SetTerrainProfile(ap, profile, includeTerrainProfile);
             return ap;
         }

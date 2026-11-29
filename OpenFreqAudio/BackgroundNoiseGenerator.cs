@@ -8,10 +8,12 @@ namespace OpenFreqAudio;
 ///
 /// Two components, summed before the IF filter:
 /// <list type="number">
-/// <item>Thermal noise, modeled as a complex Gaussian distribution</item>
+/// <item>Gaussian noise (thermal, sky and earth, galactic, etc.),
 /// <item>Impulses — Poisson arrivals in time, each a complex delta with
 /// uniformly random phase and log-normal magnitude.</item>
 /// </list>
+/// <see cref="ExternalNoise"/> gives the power of each,
+/// based on the frequency and the receiver's noise figure.
 /// Both are run through a complex lowpass at IF_BW/2.
 /// This band-limits the noise to the channel, and gives each impulse its duration.
 ///
@@ -61,11 +63,10 @@ namespace OpenFreqAudio;
 /// RadioPlayback claims to be modelling; the same threshold sat 14.8 dB up under
 /// the old generator. That is the operative statistic, since the squelch detector
 /// follows mean power. Pick a different one for "the floor" and the margin moves:
-/// 8.7 dB over the envelope mean (VHF noise here is impulsive, not Rayleigh, so its
-/// mean envelope is 0.73 rather than √π/2), and 5.5 dB over where the AGC settled back
-/// when AgcDecay was 3.3 ms — which is where the gate used to sit, and why it was so
-/// easily broken. At today's 33 ms decay the AGC rests near 2.1 on this noise, so that
-/// margin would now be nil; squelch has its own detector precisely so it doesn't care.
+/// 8.7 dB over the envelope mean, and 5.5 dB over where the AGC settled back when
+/// AgcDecay was 3.3 ms — which is where the gate used to sit and why it was so easily broken.
+/// At today's 33 ms decay the AGC rests near 2.1 on this noise,
+/// so that margin would now be nil; squelch has its own detector precisely so it doesn't care.
 /// </summary>
 public class BackgroundNoiseGenerator
 {
@@ -78,78 +79,68 @@ public class BackgroundNoiseGenerator
     // to within about a dB. It also sets the ringing length T_eff ≈ 1/IF_BW = 125 µs that
     // gives an injected delta its duration, and with λ·T_eff ≈ 0.3 at VHF that is what keeps
     // impulses resolvable as crackle rather than overlapping into a roar (Middleton class A).
-    private const double IfBandwidthHz = 8000.0;
+    //
+    // ExternalNoise.NoiseFloorDbm gives the noise floor in this bandwidth.
+    public const double IfBandwidthHz = 8000.0;
     private const int IfFilterOrder = 4;
 
-
     /// <summary>
-    /// Noise character at one frequency. There is no VHF/UHF switch: the difference
-    /// between the bands is that external noise falls off with frequency while the
-    /// receiver's own thermal floor does not, which is a continuous law rather than a
-    /// cliff at 200 MHz. See <see cref="ForFrequency"/>.
+    /// Noise character for one receiver at one frequency. There is no VHF/UHF switch: external
+    /// noise falls off with frequency while the receiver's own noise does not, which is a
+    /// continuous law rather than a cliff at 200 MHz. See <see cref="ExternalNoise"/>.
     /// </summary>
     private readonly record struct BandNoise(
         double ImpulseRateHz,        // λ, impulse arrivals per second
-        double Gamma,                // thermal / (ambient external + corona)
+        double ImpulsiveShare,       // (man-made + corona) / total
         double LogNormalSigma,       // s, spread of impulse magnitudes
         double ExternalNoiseGain)    // amplitude of the raised floor; 1 in clear air
     {
         // λ and s belong to the impulse *sources*, not to the frequency. The same spark
         // gap fires at the same rate whoever is listening, and the spread of discharge
         // strengths is a property of the discharge. What frequency decides is how much
-        // of that energy lands in the passband, which is what Γ carries.
+        // of that energy lands in the passband, which is what the impulsive share carries.
         private const double SourceImpulseRateHz = 2400.0;
         private const double SourceMagnitudeSpread = 0.5;
 
-        // Anchor: at 120 MHz P.372's median external noise sits ~6 dB over a typical
-        // receiver's thermal floor, so external/thermal = 4 and Γ = 0.25.
-        private const double AnchorMhz = 120.0;
-        private const double AnchorExternalPower = 4.0;
-
-        // External noise falls 27.7 dB/decade (P.372's man-made slope; galactic is 23)
-        // while receiver thermal is flat, so their ratio scales as f^2.77.
-        private const double ExternalSlope = 2.77;
-
         // Corona discharge falls off faster than ambient man-made noise. That, plus the
-        // thermal floor it has to climb over being relatively larger up there, is why
+        // receiver noise it has to climb over being relatively larger up there, is why
         // P-static blankets VHF and leaves UHF usable.
+        private const double CoronaAnchorMhz = 120.0;
         private const double CoronaSlope = 4.0;
 
-        // Severe P-static is worth about +40 dB of external noise power at the anchor.
-        private const double CoronaPowerDb = 40.0;
+        // Severe P-static at the anchor, relative to kT0B like the other external noise.
+        // That is about 40 dB over the noise of an aircraft receiver and its feeder (NF 10 dB
+        // plus 2 dB), where the earlier model put it.
+        private const double CoronaPowerDb = 52.0;
 
         /// <summary>
-        /// Noise parameters for a frequency, optionally in precipitation static
-        /// (0 clear, 1 severe). Everything is a noise power relative to the receiver's
-        /// own thermal floor, which is 1 by definition and flat with frequency.
+        /// Noise parameters for a receiver with the given clear-air noise, optionally in
+        /// precipitation static (0 clear, 1 severe).
         /// </summary>
-        public static BandNoise ForFrequency(int frequencyKhz, float precipitation = 0f)
+        public static BandNoise For(int frequencyKhz, ExternalNoise.NoiseFactors clearAir, float precipitation)
         {
-            double ratio = frequencyKhz / 1000.0 / AnchorMhz;
-
-            double external = AnchorExternalPower * Math.Pow(ratio, -ExternalSlope);
             double corona = precipitation <= 0f
                 ? 0.0
                 : (Math.Pow(10.0, CoronaPowerDb / 10.0 * precipitation) - 1.0)
-                  * Math.Pow(ratio, -CoronaSlope);
+                  * Math.Pow(frequencyKhz / 1000.0 / CoronaAnchorMhz, -CoronaSlope);
 
-            double impulsive = external + corona;
+            double impulsive = clearAir.Impulsive + corona;
+            double total = clearAir.Gaussian + impulsive;
 
             // Corona is a continuous discharge rather than discrete sparks, so as it
             // takes over, the arrival rate climbs until impulses overlap inside the IF
             // filter's response and stop being resolvable. That is the whole mechanism
             // behind P-static being a roar and not a crackle.
-            double coronaShare = corona / impulsive;
+            double coronaShare = impulsive > 0.0 ? corona / impulsive : 0.0;
             double rate = SourceImpulseRateHz * (1.0 + 9.0 * coronaShare);
 
-            // Total noise power goes from 1 + external to 1 + external + corona
-            // (thermal is 1 by definition), but the generator normalizes whatever it
-            // is handed to unit power, so the extra floor has to be reapplied
-            // afterwards as an amplitude — hence the square root.
+            // ReceivedSnrDb is quoted against the clear-air floor, but the generator
+            // normalizes whatever it is handed to unit power, so corona's extra power
+            // has to be reapplied afterwards as an amplitude — hence the square root.
             // The link budget is this term's right home once weather gets plumbed.
-            double gain = Math.Sqrt((1.0 + impulsive) / (1.0 + external));
+            double gain = Math.Sqrt(total / clearAir.Total);
 
-            return new BandNoise(rate, 1.0 / impulsive, SourceMagnitudeSpread, gain);
+            return new BandNoise(rate, impulsive / total, SourceMagnitudeSpread, gain);
         }
     }
 
@@ -165,6 +156,7 @@ public class BackgroundNoiseGenerator
     private readonly double _noiseGain;
 
     private readonly int _frequencyKhz;
+    private readonly ExternalNoise.NoiseFactors _clearAir;
     private BandNoise _band;
 
     private double _arrivalProb;    // λ / Fs, impulses per sample
@@ -178,8 +170,18 @@ public class BackgroundNoiseGenerator
 
     private double? _spareGaussian;
 
+    /// <param name="noiseFigureDb">The receiver's noise figure, which sets how much of the
+    /// noise is Gaussian</param>
     /// <param name="seed">Fixed seed for tests. Production leaves this null.</param>
-    public BackgroundNoiseGenerator(int sampleRate, int frequencyKhz, int? seed = null)
+    public BackgroundNoiseGenerator(int sampleRate, int frequencyKhz, double noiseFigureDb, int? seed = null)
+        : this(sampleRate, frequencyKhz, ExternalNoise.Factors(frequencyKhz, noiseFigureDb), seed)
+    {
+    }
+
+    /// <param name="clearAir">The Gaussian and impulsive noise powers, in any unit</param>
+    /// <param name="seed">Fixed seed for tests. Production leaves this null.</param>
+    internal BackgroundNoiseGenerator(int sampleRate, int frequencyKhz, ExternalNoise.NoiseFactors clearAir,
+        int? seed = null)
     {
         _sampleRate = sampleRate;
 
@@ -195,6 +197,7 @@ public class BackgroundNoiseGenerator
         _noiseGain = MeasureImpulseResponse(cutoff, IfFilterOrder);
 
         _frequencyKhz = frequencyKhz;
+        _clearAir = clearAir;
         UpdateScales();
     }
 
@@ -206,7 +209,7 @@ public class BackgroundNoiseGenerator
     /// it is a roar and not a crackle because the arrival rate climbs until impulses
     /// overlap inside the IF filter's response, and it blankets VHF while leaving UHF
     /// usable because corona falls off faster with frequency than ambient noise does
-    /// and has a relatively larger thermal floor to climb over up there.
+    /// and has relatively more receiver noise to climb over up there.
     ///
     /// Nothing drives this yet — the weather state is in the sim but is not plumbed
     /// through to the receiver.
@@ -275,11 +278,11 @@ public class BackgroundNoiseGenerator
 
     private void UpdateScales()
     {
-        _band = BandNoise.ForFrequency(_frequencyKhz, _precipitation);
+        _band = BandNoise.For(_frequencyKhz, _clearAir, _precipitation);
         _logNormalSigma = _band.LogNormalSigma;
 
-        double thermalFraction = _band.Gamma / (1.0 + _band.Gamma);
-        double impulseFraction = 1.0 / (1.0 + _band.Gamma);
+        double impulseFraction = _band.ImpulsiveShare;
+        double thermalFraction = 1.0 - impulseFraction;
 
         _arrivalProb = _band.ImpulseRateHz / _sampleRate;
         _expNegArrival = Math.Exp(-_arrivalProb);

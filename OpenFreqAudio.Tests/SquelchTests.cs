@@ -30,7 +30,7 @@ namespace OpenFreqAudio.Tests
         /// </summary>
         private static IEnumerable<float> Envelope(double cnDb, int carrierSamples, int total, int seed)
         {
-            var noise = new BackgroundNoiseGenerator(Fs, VhfKhz, seed);
+            var noise = new BackgroundNoiseGenerator(Fs, VhfKhz, BackgroundNoiseTests.OldSplit(VhfKhz), seed);
             double a = Math.Pow(10, cnDb / 20.0);
             for (int n = 0; n < total; ++n)
             {

@@ -194,8 +194,8 @@
                             Background="#33FF6666" Foreground="OrangeRed"
                             Padding="6,2" FontSize="11"/>
                 </StackPanel>
-                <TextBlock Text="{Binding RxDbm, StringFormat='{}{0} dBm'}"/>
-                <Slider Minimum="-110" Maximum="-50" Value="{Binding RxDbm}" ValueChanged="OnAltSliderChanged"/>
+                <TextBlock Text="{Binding RxNoiseFigureDb, StringFormat='NF {0} dB'}"/>
+                <Slider Minimum="0" Maximum="30" Value="{Binding RxNoiseFigureDb}" ValueChanged="OnAltSliderChanged"/>
             </StackPanel>
             <!-- Shared Settings -->
             <StackPanel Grid.Column="3" Margin="5">
