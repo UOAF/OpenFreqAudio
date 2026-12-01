@@ -164,14 +164,14 @@ namespace OpenFreqAudio
         }
 
 
-        // Get the elevation at the given location in meters.
-        // Deliberately use nearest-neighbor sampling.
-        // Bilinear/trilinear/sinc/etc. would bias towards _lower_ heights
-        // by averaging out peaks, when peak height is exactly what we want!
+        /// <summary>
+        /// The height of the ground at the given location, in meters.
+        /// Like BMS, this interpolates between the samples around the location (see <see cref="HeightPyramid.SampleFeet"/>).
+        /// </summary>
         public double SampleElevation(double xMeters, double yMeters)
         {
-            var (col, row) = ToCell(xMeters, yMeters);
-            return pyramid.SampleNativeFeet(col, row) * FT_TO_M;
+            var (x, y) = ToGrid(xMeters, yMeters);
+            return pyramid.SampleFeet(x, y) * FT_TO_M;
         }
 
         /// <summary>
@@ -195,12 +195,15 @@ namespace OpenFreqAudio
             return pyramid.IsWater(col, row);
         }
 
+        // Convert world coordinates → the fractional DEM column and row
+        private (double x, double y) ToGrid(double xMeters, double yMeters)
+            => ((xMeters - originX) / cellSizeMeters, (yMeters - originY) / cellSizeMeters);
+
         // Convert world coordinates → the nearest DEM pixel
         private (int col, int row) ToCell(double xMeters, double yMeters)
         {
-            double gx = (xMeters - originX) / cellSizeMeters;
-            double gy = (yMeters - originY) / cellSizeMeters;
-            return ((int)Math.Round(gx), (int)Math.Round(gy));
+            var (x, y) = ToGrid(xMeters, yMeters);
+            return ((int)Math.Round(x), (int)Math.Round(y));
         }
 
         // Free-space path loss (dB)

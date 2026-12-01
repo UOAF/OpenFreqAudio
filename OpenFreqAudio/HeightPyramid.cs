@@ -372,13 +372,14 @@ public sealed class HeightPyramid : IDisposable
     /// <summary>
     /// Builds the first pyramid level, and the water class bits of the L1 words.
     /// Each L1 sample is the max of the merged heights (leveled ground, raised to the water surface)
-    /// of its base cells.
+    /// at the corners of the 32x32 heightmap cells in its block.
     /// </summary>
     /// <remarks>
     /// This is the expensive level — it touches every base heightmap sample.
     /// Read through the raw pointers, with no bounds check for each sample,
     /// and parallelize over output rows.
     /// Each (bx,by) cell writes a distinct samples[] and l1Words[] index, so no locking is needed.
+    /// A second pass reads the samples of the next blocks, after the first pass writes every L1 word.
     /// Individual lookups elsewhere go through DEMReader.Sample, which checks bounds.
     /// (The coarser levels are tiny and stay serial.)
     /// </remarks>
@@ -467,6 +468,39 @@ public sealed class HeightPyramid : IDisposable
                 }
             }
         });
+
+        // Add the samples of the next blocks that are corners of this block's cells.
+        // For example, with 4x4 blocks:
+        //
+        //   o o o o +      o = samples that the block owns (4×4)
+        //   o o o o +      + = samples of the next blocks that are corners
+        //   o o o o +          of the block's cells
+        //   o o o o +
+        //   + + + + +      4×4 cells → 5×5 corner samples
+        //
+        // SampleNativeFeet is safe to call since all L1 words are written above.
+        // Each block writes only its own L1 sample, and reads only heightmap samples.
+        Parallel.For(0, l1h, by =>
+        {
+            int nextY = (by + 1) * BlockSize;
+            for (int bx = 0; bx < l1w; bx++)
+            {
+                int nextX = (bx + 1) * BlockSize;
+                int cell = by * l1w + bx;
+                short acc = l1.samples[cell];
+                if (nextY < height)
+                {
+                    int xEnd = Math.Min(nextX, width - 1);
+                    for (int x = bx * BlockSize; x <= xEnd; x++) acc = Math.Max(acc, SampleNativeFeet(x, nextY));
+                }
+                if (nextX < width)
+                {
+                    int yEnd = Math.Min(nextY, height);
+                    for (int y = by * BlockSize; y < yEnd; y++) acc = Math.Max(acc, SampleNativeFeet(nextX, y));
+                }
+                l1.samples[cell] = acc;
+            }
+        });
         return l1;
     }
 
@@ -490,6 +524,77 @@ public sealed class HeightPyramid : IDisposable
         if (waterClass == WaterClass.AllWater) return WaterAt(x, y);
         short ground = LeveledAt(x, y, word);
         return waterClass == WaterClass.Mixed ? Math.Max(ground, WaterAt(x, y)) : ground;
+    }
+
+    /// <summary>
+    /// The height of the ground at a fractional position, in feet.
+    /// <paramref name="x"/> is the column, and <paramref name="y"/> is the row.
+    /// </summary>
+    /// <remarks>
+    /// Like BMS, we run bilinear sampling from the 4 corners of the cell.
+    /// Clamp edges.
+    /// </remarks>
+    public double SampleFeet(double x, double y)
+    {
+        int col = (int)Math.Floor(x);
+        int row = (int)Math.Floor(y);
+        return CornersOf(col, row).HeightAt(x - col, y - row);
+    }
+
+    /// <summary>The merged heights at the corners of a cell, with the corners clamped to the map</summary>
+    private CellCorners CornersOf(int col, int row) => new(
+        SampleNativeFeet(col, row), SampleNativeFeet(col + 1, row),
+        SampleNativeFeet(col, row + 1), SampleNativeFeet(col + 1, row + 1));
+
+    /// <summary>
+    /// The heights, in feet, at the corners of a heightmap cell:
+    /// A at (col, row), B at (col + 1, row), C at (col, row + 1), and D at (col + 1, row + 1).
+    /// </summary>
+    private readonly record struct CellCorners(double A, double B, double C, double D)
+    {
+        /// <summary>
+        /// The bilinear height at fraction <paramref name="s"/> of the cell along its row,
+        /// and fraction <paramref name="t"/> along its column
+        /// </summary>
+        public double HeightAt(double s, double t)
+        {
+            double top = A + s * (B - A);
+            double bottom = C + s * (D - C);
+            return top + t * (bottom - top);
+        }
+
+        /// <summary>
+        /// The highest point of the surface on the line from (s0, t0) to (s1, t1) in this cell.
+        /// </summary>
+        /// <returns>The fraction r of the way along the line, and the height there</returns>
+        /// <remarks>
+        /// s and t change linearly along the line, so the height is a quadratic in r.
+        /// Its max is at one end of the line, or at the vertex when the quadratic curves down.
+        /// </remarks>
+        public (double r, double height) MaxOnLine(double s0, double t0, double s1, double t1)
+        {
+            double ds = s1 - s0;
+            double dt = t1 - t0;
+            (double r, double height) best = (0.0, HeightAt(s0, t0));
+            double end = HeightAt(s1, t1);
+            if (end > best.height) best = (1.0, end);
+
+            // The height is A + (B - A)s + (C - A)t + twist·s·t,
+            // so along the line it is h(0) + slope·r + twist·ds·dt·r².
+            double twist = A - B - C + D;
+            double curve = twist * ds * dt;
+            if (curve < 0)
+            {
+                double slope = (B - A) * ds + (C - A) * dt + twist * (s0 * dt + t0 * ds);
+                double r = -slope / (2 * curve);
+                if (r > 0 && r < 1)
+                {
+                    double h = HeightAt(s0 + r * ds, t0 + r * dt);
+                    if (h > best.height) best = (r, h);
+                }
+            }
+            return best;
+        }
     }
 
     /// <summary>
@@ -547,7 +652,10 @@ public sealed class HeightPyramid : IDisposable
 
     internal int LevelCount => levels.Count;
 
-    /// <summary>The max height, in feet, of the cell at the given level that covers base cell (x, y)</summary>
+    /// <summary>
+    /// The max ground height, in feet, in the pyramid cell at the given level that covers base cell (x, y).
+    /// This includes the corners of its heightmap cells on the next blocks (see <see cref="BuildL1"/>).
+    /// </summary>
     internal short MaxAt(int level, int x, int y)
     {
         Level lvl = levels[level];
@@ -606,11 +714,7 @@ public sealed class HeightPyramid : IDisposable
         var profile = new List<(double dist, double elev)>();
 
         // Get the elevation at the given location in meters.
-        // Deliberately use nearest-neighbor sampling.
-        // Bilinear/trilinear/sinc/etc. would bias towards _lower_ heights
-        // by averaging out peaks, when peak height is exactly what we want!
-        double GroundAt(double px, double py) =>
-            SampleNativeFeet((int)Math.Round(px), (int)Math.Round(py)) * FeetToMeters;
+        double GroundAt(double px, double py) => SampleFeet(px, py) * FeetToMeters;
 
         if (D < 1.0)
         {
@@ -634,8 +738,8 @@ public sealed class HeightPyramid : IDisposable
 
         bool hadNativeDescent = false;
 
-        // Amanatides–Woo DDA over native pixels for the [t0, t1] segment: one real
-        // ground sample per native cell the ray crosses.
+        // Amanatides–Woo DDA over native cells for the [t0, t1] segment.
+        // For each cell that the ray crosses, add the highest point of the ground on the ray in that cell.
         void NativeWalk(double t0, double t1)
         {
             hadNativeDescent = true;
@@ -650,9 +754,14 @@ public sealed class HeightPyramid : IDisposable
             double t = t0;
             while (t < t1)
             {
-                profile.Add((t * D, SampleNativeFeet(ix, iy) * FeetToMeters));
-                if (tMaxX < tMaxY) { t = tMaxX; ix += stepX; tMaxX += tDeltaX; }
-                else { t = tMaxY; iy += stepY; tMaxY += tDeltaY; }
+                double tExit = Math.Min(Math.Min(tMaxX, tMaxY), t1);
+                var (r, feet) = CornersOf(ix, iy).MaxOnLine(
+                    ax + t * dx - ix, ay + t * dy - iy,
+                    ax + tExit * dx - ix, ay + tExit * dy - iy);
+                profile.Add(((t + r * (tExit - t)) * D, feet * FeetToMeters));
+                if (tMaxX < tMaxY) { ix += stepX; tMaxX += tDeltaX; }
+                else { iy += stepY; tMaxY += tDeltaY; }
+                t = tExit;
             }
         }
 
