@@ -752,15 +752,31 @@ public sealed class HeightPyramid : IDisposable
             double tDeltaX = dx != 0 ? Math.Abs(1.0 / dx) : double.PositiveInfinity;
             double tDeltaY = dy != 0 ? Math.Abs(1.0 / dy) : double.PositiveInfinity;
             double t = t0;
+            var c = CornersOf(ix, iy);
             while (t < t1)
             {
                 double tExit = Math.Min(Math.Min(tMaxX, tMaxY), t1);
-                var (r, feet) = CornersOf(ix, iy).MaxOnLine(
+                var (r, feet) = c.MaxOnLine(
                     ax + t * dx - ix, ay + t * dy - iy,
                     ax + tExit * dx - ix, ay + tExit * dy - iy);
                 profile.Add(((t + r * (tExit - t)) * D, feet * FeetToMeters));
-                if (tMaxX < tMaxY) { ix += stepX; tMaxX += tDeltaX; }
-                else { iy += stepY; tMaxY += tDeltaY; }
+                // The next cell shares 2 corners with this one.
+                if (tMaxX < tMaxY)
+                {
+                    ix += stepX;
+                    tMaxX += tDeltaX;
+                    c = stepX > 0
+                        ? new(c.B, SampleNativeFeet(ix + 1, iy), c.D, SampleNativeFeet(ix + 1, iy + 1))
+                        : new(SampleNativeFeet(ix, iy), c.A, SampleNativeFeet(ix, iy + 1), c.C);
+                }
+                else
+                {
+                    iy += stepY;
+                    tMaxY += tDeltaY;
+                    c = stepY > 0
+                        ? new(c.C, c.D, SampleNativeFeet(ix, iy + 1), SampleNativeFeet(ix + 1, iy + 1))
+                        : new(SampleNativeFeet(ix, iy), SampleNativeFeet(ix + 1, iy), c.A, c.B);
+                }
                 t = tExit;
             }
         }
@@ -828,13 +844,14 @@ public sealed class HeightPyramid : IDisposable
             }
         }
 
-        Visit(levels.Count - 1, 0, 0, 0.0, 1.0); // Start our recursive walk!
-
-        // Add our endpoints, then deduplicate (keep the higher elevation on collisions).
+        // Visit adds its samples in order of distance, so the profile needs no sort.
         profile.Add((0.0, GroundAt(ax, ay)));
+        Visit(levels.Count - 1, 0, 0, 0.0, 1.0); // Start our recursive walk!
         profile.Add((D, GroundAt(bx, by)));
-        profile.Sort((p, q) => p.dist.CompareTo(q.dist));
 
+        // Deduplicate (keep the higher elevation on collisions).
+        // Rounding can put a sample a little before the previous one,
+        // but it's within this epsilon and merged here.
         double epsDist = 0.25 * cellSizeM;
         int count = profile.Count;
         int w = 0;
