@@ -400,6 +400,18 @@ public class RadioPlayback : IDisposable
     /// </summary>
     public float OwnVoiceSfxVolume { get; set; } = 1.0f;
 
+    /// <summary>
+    /// True: own-voice ambient SFX (cockpit, mask, …) run for the whole capture, so the recording
+    /// has them between transmissions too. False: the own-voice chain is heard only while PTT is
+    /// keyed, faded in and out over a few ms so key-down/up don't click.
+    /// </summary>
+    public bool OwnVoiceSfxBetweenTransmissions { get; set; } = true;
+
+    // Fade time of the own-voice gate when OwnVoiceSfxBetweenTransmissions is off.
+    private const float OwnVoiceGateFadeSeconds = 0.010f;
+    // Current own-voice gate gain (0..1). DSP thread only.
+    private float _ownVoiceGate = 1f;
+
     public bool Apply3dEffects { get; set; }
 
     // Wet/dry blend (0..1) for the transmitter-side ambient noise layer.
@@ -1110,9 +1122,11 @@ public class RadioPlayback : IDisposable
             OggOpusRecorder? recorder;
             int monitorStream;
             OwnVoiceRadioRenderer? ownVoiceRenderer;
+            bool ownTransmitting;
             lock (_lock)
             {
                 transmittingFrequencies = Apply3dEffects ? new(_transmittingFrequencies) : [];
+                ownTransmitting = _transmittingFrequencies.Count > 0;
                 streams = _streams.Values.ToList();
 
                 capturing = Capturing;
@@ -1495,10 +1509,13 @@ public class RadioPlayback : IDisposable
             // incoming side is "as heard" minus our own raw mic loopback. Our own voice
             // is added back rendered through the radio FX (CaptureRecordingFrame).
             if (capturing && !_wasCapturing)
+            {
                 _captureLimiter.Reset();
+                _ownVoiceGate = OwnVoiceSfxBetweenTransmissions || ownTransmitting ? 1f : 0f;
+            }
             _wasCapturing = capturing;
             if (capturing)
-                CaptureRecordingFrame(samples, recorder, monitorStream, ownVoiceRenderer);
+                CaptureRecordingFrame(samples, recorder, monitorStream, ownVoiceRenderer, ownTransmitting);
 
             // Several radios at once and high volume settings can add up past full scale.
             // Clipping there would make loud, broadband pops, far outside our 300-3000 Hz passband.
@@ -1657,7 +1674,7 @@ public class RadioPlayback : IDisposable
     /// the DSP thread; the encode itself happens on the recorder's own thread.
     /// </summary>
     private void CaptureRecordingFrame(int samples, OggOpusRecorder? recorder, int monitorStream,
-        OwnVoiceRadioRenderer? renderer)
+        OwnVoiceRadioRenderer? renderer, bool ownTransmitting)
     {
         int stereo = samples * 2;
         if (_recordStereo.Length < stereo) _recordStereo = new float[stereo];
@@ -1679,15 +1696,24 @@ public class RadioPlayback : IDisposable
 
             renderer.Process(_ownVoiceScratch, samples, OwnVoiceSfxVolume);
 
+            // The renderer still runs every frame when gated, so the SFX stay continuous and
+            // there's no restart transient at key-down; the gate just fades its output.
+            float gateTarget = OwnVoiceSfxBetweenTransmissions || ownTransmitting ? 1f : 0f;
+            float gateStep = 1f / (OwnVoiceGateFadeSeconds * SampleRate);
+
             // Centre pan: each channel gets cos45° = sin45° ≈ 0.707, scaled by MasterVolume —
             // matches the gain staging a centre-panned, unity-volume incoming stream receives.
             float ownGain = 0.70710678f * MasterVolume;
+            float gate = _ownVoiceGate;
             for (int i = 0; i < samples; i++)
             {
-                float s = ownGain * _ownVoiceScratch[i];
+                if (gate < gateTarget) gate = MathF.Min(gate + gateStep, gateTarget);
+                else if (gate > gateTarget) gate = MathF.Max(gate - gateStep, gateTarget);
+                float s = ownGain * gate * _ownVoiceScratch[i];
                 _recordStereo[i * 2] += s;
                 _recordStereo[i * 2 + 1] += s;
             }
+            _ownVoiceGate = gate;
         }
 
         // In case multiple RX channels plus our own voice make us clip:
