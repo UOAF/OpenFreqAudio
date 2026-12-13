@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using ManagedBass;
 using ManagedBass.Mix;
@@ -113,6 +114,11 @@ public class RadioPlayback : IDisposable
         // Only ever touched on the DSP thread.
         public double CarrierPhase;
 
+        // The two-ray fading from the reflection off water, which multiplies the carrier per sample.
+        // It also keeps the deepest fade of the current transmission, for the RX end line.
+        // Only touched on the DSP thread, except for the last RX end line in StopStreamInternal.
+        public ReflectionFader ReflectionFader { get; } = new();
+
         // Audio to play is pushed here and pulled by playback.
         public SyncRope<float> Buffer { get; } = new();
         // Scratch space for decoding and FX application
@@ -134,6 +140,11 @@ public class RadioPlayback : IDisposable
         public long LastAudioTicks;
         public long GapStartTicks;
         public long LastGapLogTicks;
+
+        // The current transmission, for the RX end line. See LogTalkspurtEnd. DSP thread only,
+        // except for StopStreamInternal.
+        public long TalkspurtStartTicks;
+        public bool TalkspurtOpen;
 
         public void StopFileReader()
         {
@@ -708,6 +719,10 @@ public class RadioPlayback : IDisposable
     {
         if (!_streams.TryGetValue(streamId, out var stream)) return;
 
+        // The DSP callback works on a copy of the stream list,
+        // so it can still be in its last callback for this stream.
+        if (stream.TalkspurtOpen) LogTalkspurtEnd(stream);
+
         // Stop file reader if any
         if (!stream.IsPush)
         {
@@ -1168,6 +1183,13 @@ public class RadioPlayback : IDisposable
                 {
                     BeginStreamGap(stream, callbackTicks);
                     stream.Samples = new Memory<float>();
+                    // We only learn how long a gap was when audio comes back, so check here
+                    // whether this gap has already ended the transmission.
+                    if (stream.TalkspurtOpen &&
+                        (double)(callbackTicks - stream.GapStartTicks) / Stopwatch.Frequency * 1000 > TalkspurtGapMs)
+                    {
+                        LogTalkspurtEnd(stream);
+                    }
                     continue;
                 }
 
@@ -1179,7 +1201,14 @@ public class RadioPlayback : IDisposable
                 // On the start of a new transmission, start with the last physics update.
                 if (firstAudio || gapSeconds * 1000 > TalkspurtGapMs)
                 {
+                    // The check in the empty-buffer branch normally ended the last transmission already.
+                    // This catches a gap with no callbacks in it, for example when the device stalled.
+                    if (stream.TalkspurtOpen) LogTalkspurtEnd(stream);
+
                     stream.CarrierSmoother.Reset(target);
+                    stream.ReflectionFader.Start(target.ReflectionPhase);
+                    stream.TalkspurtStartTicks = callbackTicks;
+                    stream.TalkspurtOpen = true;
                 }
                 stream.CarrierStart = stream.CarrierSmoother.Carrier;
                 stream.CarrierSmoother.Step(target, (double)samples / SampleRate);
@@ -1326,6 +1355,12 @@ public class RadioPlayback : IDisposable
                         // A stream with no samples this round isn't in transmittingStreams,
                         // so a genuine dropout still falls back to noise within a callback.
                         var txSamples = txStream.Samples.Span;
+
+                        // The two-ray fading from the reflection off water. This loop runs once per
+                        // transmitter per callback, so the fader advances once per callback.
+                        var fader = txStream.ReflectionFader;
+                        fader.BeginCallback(start, end, samples);
+
                         var theta = txStream.CarrierPhase;
                         for (int n = 0; n < samples; ++n)
                         {
@@ -1333,7 +1368,7 @@ public class RadioPlayback : IDisposable
                             // n + 1 here and for the phase step, so the last sample lands on
                             // CarrierEnd, which is where the next callback starts.
                             var carrier = start.Amplitude + amplitudeSlope * (n + 1);
-                            var amplitude = carrier * (1 + samp * ModIndex);
+                            var amplitude = carrier * fader.Next(carrier) * (1 + samp * ModIndex);
 
                             // Sum IQ components _before_ taking the length of the vector,
                             // as that's a nonlinear operation.
@@ -1616,6 +1651,28 @@ public class RadioPlayback : IDisposable
         LogOffDspThread(logger => logger.LogWarning(
             "Stream {StreamId} on {Frequency:F3} MHz had no samples for {GapMs:F1} ms",
             streamId, freqKhz / 1000.0, gapSeconds * 1000));
+    }
+
+    /// <summary>
+    /// Record deepest two-ray fades and lowest C/N for the transmission.
+    /// </summary>
+    private void LogTalkspurtEnd(RadioStream stream)
+    {
+        stream.TalkspurtOpen = false;
+        var fader = stream.ReflectionFader;
+        if (double.IsPositiveInfinity(fader.MinCarrier)) return;
+
+        var streamId = stream.StreamId;
+        double durationSeconds = (double)(stream.LastAudioTicks - stream.TalkspurtStartTicks) / Stopwatch.Frequency;
+        bool hadReflection = fader.HadReflection;
+        double waterLossDb = 20 * Math.Log10(fader.MinGain);
+        double minSnrDb = 20 * Math.Log10(fader.MinCarrier);
+
+        LogOffDspThread(logger => logger.LogInformation(
+            "RX end {StreamId}: {DurationSeconds:F1} s, deepest water loss {WaterLoss}, lowest C/N {MinSnrDb:F1} dB",
+            streamId, durationSeconds,
+            hadReflection ? waterLossDb.ToString("F1", CultureInfo.InvariantCulture) + " dB" : "none",
+            minSnrDb));
     }
 
     /// <summary>

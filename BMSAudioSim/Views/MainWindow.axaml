@@ -151,6 +151,14 @@
                         <TextBlock Name="Power1Text" Text="n/a" />
                     </StackPanel>
                 </Grid>
+                <Grid ColumnDefinitions="6*,4*">
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="Water reflection:" FontWeight="Bold" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" HorizontalAlignment="Right">
+                        <TextBlock Name="Reflection1Text" Text="n/a" />
+                    </StackPanel>
+                </Grid>
             </StackPanel>
             <!-- Sender 2 -->
             <StackPanel Grid.Column="1" Margin="5">
@@ -181,6 +189,14 @@
                     </StackPanel>
                     <StackPanel Grid.Column="1" HorizontalAlignment="Right">
                         <TextBlock Name="Power2Text" Text="n/a" />
+                    </StackPanel>
+                </Grid>
+                <Grid ColumnDefinitions="6*,4*">
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="Water reflection:" FontWeight="Bold" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" HorizontalAlignment="Right">
+                        <TextBlock Name="Reflection2Text" Text="n/a" />
                     </StackPanel>
                 </Grid>
             </StackPanel>

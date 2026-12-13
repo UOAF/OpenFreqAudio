@@ -37,14 +37,17 @@ namespace OpenFreqAudio.Tests
             h.Sim.CalculateAudioParams(TxX, PathY, surfaceMeters + TxHeight, RxX, PathY, surfaceMeters + RxHeight,
                 FrequencyKhz, txAltitudeIsMSL: true, rxAltitudeIsMSL: true);
 
-        /// <summary>The two-ray gain, in dB, over a path whose antennas are the given heights above surfaceMeters</summary>
+        /// <summary>
+        /// The two-ray gain at the start of a transmission, in dB,
+        /// over a path whose antennas are the given heights above surfaceMeters
+        /// </summary>
         private static double TwoRayDb(TerrainHarness h, double surfaceMeters)
         {
             var ap = Calculate(h, surfaceMeters);
             Assert.Equal(0f, ap.TerrainLossDb);
-            double gain = ap.ReceivedDb - (TxPowerDbm - FastPathAudioSim.SystemLossDb - ap.FreeSpaceLossDb);
-            Assert.Equal(gain, ap.WaterReflectionDb ?? 0.0, 3);
-            return gain;
+            // The mixer applies the two-ray gain, so the received level leaves it out.
+            Assert.Equal(TxPowerDbm - FastPathAudioSim.SystemLossDb - ap.FreeSpaceLossDb, ap.ReceivedDb, 0.001);
+            return 20.0 * Math.Log10(ReflectionFader.TwoRayGain(ap.ReflectionAmplitude, ap.ReflectionPhase));
         }
 
         [Fact]
@@ -55,7 +58,7 @@ namespace OpenFreqAudio.Tests
             const double before = -18.3443;
             using var h = Map(-41, _ => 0);
             Assert.Equal(before, TwoRayDb(h, 0.0), 4);
-            Assert.NotNull(Calculate(h, 0.0).WaterReflectionDb);
+            Assert.NotEqual(0f, Calculate(h, 0.0).ReflectionAmplitude);
         }
 
         [Fact]
@@ -109,7 +112,92 @@ namespace OpenFreqAudio.Tests
             static short Water(double x) => Math.Abs(x - SpecularX) <= 50.0 ? (short)-500 : (short)0;
             using var h = Map(10, Water);
             Assert.Equal(0.0, TwoRayDb(h, 0.0), 3);
-            Assert.Null(Calculate(h, 0.0).WaterReflectionDb);
+            Assert.Equal(0f, Calculate(h, 0.0).ReflectionAmplitude);
+        }
+
+        [Fact]
+        public void ReflectionPhase_IsThePathLengthExcessInWavelengths()
+        {
+            using var h = Map(-41, _ => 0);
+            var ap = Calculate(h, 0.0);
+
+            double rEff = FastPathAudioSim.CalculateKAvg(TxHeight, RxHeight) * FastPathAudioSim.EarthRadius;
+            var (delta, _, _, _) = FastPathAudioSim.TwoRaySpecularGeometry(TxHeight, RxHeight, RxX - TxX, rEff);
+            double wavelength = 299792458.0 / (FrequencyKhz * 1e3);
+            double expected = (2.0 * Math.PI * delta / wavelength) % (2.0 * Math.PI);
+
+            Assert.Equal(expected, ap.ReflectionPhase, 1e-5);
+            // Seawater inverts the phase, and the reflection is weaker than the direct ray.
+            Assert.InRange(ap.ReflectionAmplitude, -0.95f, -0.01f);
+        }
+
+        /// <summary>
+        /// A sea path in <see cref="RateCell"/> cells, long enough for <see cref="RatePathMeters"/>.
+        /// </summary>
+        private static TerrainHarness RateMap(Func<double, short>? waterFeetAtX = null) =>
+            new(Width, Width, (_, _) => -41, RateCell, (col, _) => (waterFeetAtX ?? (_ => 0))(col * RateCell));
+
+        private const double RateCell = 100.0;
+        private const double RatePathMeters = 5000.0;
+
+        /// <summary>The 5 km rate path, with the given velocities</summary>
+        private static AudioParams CalculateRate(TerrainHarness h, double txAlt, double rxAlt,
+            (double, double, double)? txVelocity, (double, double, double)? rxVelocity) =>
+            h.Sim.CalculateAudioParams(1000.0, 1000.0, txAlt, 1000.0 + RatePathMeters, 1000.0, rxAlt,
+                FrequencyKhz, txAltitudeIsMSL: true, rxAltitudeIsMSL: true,
+                txVelocity: txVelocity, rxVelocity: rxVelocity);
+
+        [Fact]
+        public void ReflectionRate_OnAShortPath_MatchesTheFlatEarthExcess()
+        {
+            // On a flat earth, the excess is sqrt(d² + (ht + hr)²) - sqrt(d² + (ht - hr)²).
+            // A climb of the receiver changes it at this rate.
+            const double txHeight = 1000.0, rxHeight = 500.0, climb = 10.0;
+            const double d = RatePathMeters;
+            double dDeltaDhr = (txHeight + rxHeight) / Math.Sqrt(d * d + Math.Pow(txHeight + rxHeight, 2)) +
+                               (txHeight - rxHeight) / Math.Sqrt(d * d + Math.Pow(txHeight - rxHeight, 2));
+            double wavelength = 299792458.0 / (FrequencyKhz * 1e3);
+            double expectedHz = climb * dDeltaDhr / wavelength;
+
+            using var h = RateMap();
+            var ap = CalculateRate(h, txHeight, rxHeight, (0.0, 0.0, 0.0), (0.0, 0.0, climb));
+
+            Assert.NotEqual(0f, ap.ReflectionAmplitude);
+            Assert.Equal(expectedHz, ap.ReflectionRateHz, Math.Abs(expectedHz) * 0.005);
+        }
+
+        [Fact]
+        public void ReflectionRate_ClosingSpeedMovesThePhaseToo()
+        {
+            // Closing at 250 m/s shortens the path, which makes the excess grow.
+            using var h = RateMap();
+            var ap = CalculateRate(h, 1000.0, 500.0, (250.0, 0.0, 0.0), (0.0, 0.0, 0.0));
+            Assert.True(ap.ReflectionRateHz > 1f, $"expected a fade from the closure, got {ap.ReflectionRateHz} Hz");
+        }
+
+        [Fact]
+        public void ReflectionRate_IsZeroWithoutMotionOrWithoutVelocities()
+        {
+            using var h = RateMap();
+            var still = CalculateRate(h, 1000.0, 500.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0));
+            Assert.NotEqual(0f, still.ReflectionAmplitude);
+            Assert.Equal(0f, still.ReflectionRateHz);
+
+            var noTxVelocity = CalculateRate(h, 1000.0, 500.0, null, (0.0, 0.0, 10.0));
+            Assert.Equal(0f, noTxVelocity.ReflectionRateHz);
+
+            var noRxVelocity = CalculateRate(h, 1000.0, 500.0, (0.0, 0.0, 10.0), null);
+            Assert.Equal(0f, noRxVelocity.ReflectionRateHz);
+        }
+
+        [Fact]
+        public void NoWater_GivesNoReflectionAndNoRate()
+        {
+            using var h = RateMap(_ => -500);
+            var ap = CalculateRate(h, 1000.0, 500.0, (0.0, 0.0, 0.0), (0.0, 0.0, 10.0));
+            Assert.Equal(0f, ap.ReflectionAmplitude);
+            Assert.Equal(0f, ap.ReflectionRateHz);
+            Assert.Equal(0f, ap.ReflectionPhase);
         }
     }
 }

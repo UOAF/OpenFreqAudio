@@ -1,9 +1,10 @@
 namespace OpenFreqAudio;
 
 /// <summary>
-/// A carrier's amplitude and tune offset at one instant, from its <see cref="CarrierSmoother"/>.
+/// A carrier's amplitude, tune offset, and two-ray inputs at one instant, from its <see cref="CarrierSmoother"/>.
 /// </summary>
-internal readonly record struct CarrierState(double Amplitude, double TuneOffsetPpm);
+internal readonly record struct CarrierState(
+    double Amplitude, double TuneOffsetPpm, double ReflectionAmplitude, double ReflectionRateHz);
 
 /// <summary>
 /// Smooths a transmitter's carrier between physics results (<see cref="AudioParams"/>),
@@ -20,6 +21,10 @@ internal readonly record struct CarrierState(double Amplitude, double TuneOffset
 ///
 /// Only what the mixer uses is smoothed: <see cref="AudioParams.ReceivedSnrDb"/> sets the carrier's
 /// amplitude, and <see cref="AudioParams.TuneOffsetPPM"/> sets its frequency.
+/// <see cref="AudioParams.ReflectionAmplitude"/> and <see cref="AudioParams.ReflectionRateHz"/>
+/// set the two-ray fading (see <see cref="ReflectionFader"/>).
+/// These two inputs change slowly. The two-ray gain itself never goes through this filter,
+/// because its nulls are often faster than the filter.
 /// The rest of <see cref="AudioParams"/> is a link budget for logs, so it stays as physics computed it.
 /// </remarks>
 internal class CarrierSmoother
@@ -34,18 +39,23 @@ internal class CarrierSmoother
 
     private TwoStage _receivedSnrDb;
     private TwoStage _tuneOffsetPpm;
+    private TwoStage _reflectionAmplitude;
+    private TwoStage _reflectionRateHz;
 
     public CarrierSmoother(AudioParams initial) => Reset(initial);
 
     public float ReceivedSnrDb => _receivedSnrDb.Value;
     public float TuneOffsetPPM => _tuneOffsetPpm.Value;
+    public float ReflectionAmplitude => _reflectionAmplitude.Value;
+    public float ReflectionRateHz => _reflectionRateHz.Value;
 
     /// <summary>
     /// The carrier at the current smoothed values.
     /// The SNR is a power ratio in dB over the receiver's unit-power noise,
     /// so the carrier amplitude is its square root.
     /// </summary>
-    public CarrierState Carrier => new(Math.Pow(10, ReceivedSnrDb / 20.0), TuneOffsetPPM);
+    public CarrierState Carrier =>
+        new(Math.Pow(10, ReceivedSnrDb / 20.0), TuneOffsetPPM, ReflectionAmplitude, ReflectionRateHz);
 
     /// <summary>
     /// Go straight to <paramref name="target"/>, for example when a new transmission starts.
@@ -54,6 +64,8 @@ internal class CarrierSmoother
     {
         _receivedSnrDb.Reset(target.ReceivedSnrDb);
         _tuneOffsetPpm.Reset(target.TuneOffsetPPM);
+        _reflectionAmplitude.Reset(target.ReflectionAmplitude);
+        _reflectionRateHz.Reset(target.ReflectionRateHz);
     }
 
     /// <summary>
@@ -65,9 +77,13 @@ internal class CarrierSmoother
         float alpha = (float)(1 - Math.Exp(-dtSeconds / TimeConstantSeconds));
         _receivedSnrDb.Step(target.ReceivedSnrDb, alpha);
         _tuneOffsetPpm.Step(target.TuneOffsetPPM, alpha);
+        _reflectionAmplitude.Step(target.ReflectionAmplitude, alpha);
+        _reflectionRateHz.Step(target.ReflectionRateHz, alpha);
     }
 
-    public override string ToString() => $"ReceivedSnrDb: {ReceivedSnrDb}, TuneOffsetPPM: {TuneOffsetPPM}";
+    public override string ToString() =>
+        $"ReceivedSnrDb: {ReceivedSnrDb}, TuneOffsetPPM: {TuneOffsetPPM}, " +
+        $"ReflectionAmplitude: {ReflectionAmplitude}, ReflectionRateHz: {ReflectionRateHz}";
 
     private struct TwoStage
     {

@@ -9,11 +9,14 @@ namespace OpenFreqAudio.Tests
         // One 10 ms DSP callback.
         private const double Dt = 0.01;
 
-        private static AudioParams Params(float snrDb, float tuneOffsetPpm = 1f) => new()
+        private static AudioParams Params(float snrDb, float tuneOffsetPpm = 1f,
+            float reflectionAmplitude = 0f, float reflectionRateHz = 0f) => new()
         {
             ReceivedSnrDb = snrDb,
             RadioFrequencyKHz = 141450,
             TuneOffsetPPM = tuneOffsetPpm,
+            ReflectionAmplitude = reflectionAmplitude,
+            ReflectionRateHz = reflectionRateHz,
         };
 
         [Fact]
@@ -27,6 +30,32 @@ namespace OpenFreqAudio.Tests
             // 20 dB over unit-power noise is an amplitude of 10.
             Assert.Equal(10.0, smoother.Carrier.Amplitude, 1e-9);
             Assert.Equal(1.0, smoother.Carrier.TuneOffsetPpm);
+        }
+
+        [Fact]
+        public void CarriesTheTwoRayInputs()
+        {
+            var smoother = new CarrierSmoother(Params(20f, reflectionAmplitude: -0.85f, reflectionRateHz: 1.5f));
+            Assert.Equal(-0.85, smoother.Carrier.ReflectionAmplitude, 1e-6);
+            Assert.Equal(1.5, smoother.Carrier.ReflectionRateHz, 1e-6);
+        }
+
+        [Fact]
+        public void SmoothsTheTwoRayInputs()
+        {
+            // The specular point moves from land onto the sea.
+            var smoother = new CarrierSmoother(Params(20f));
+            var target = Params(20f, reflectionAmplitude: -0.85f, reflectionRateHz: 2f);
+
+            smoother.Step(target, Dt);
+
+            Assert.InRange(smoother.ReflectionAmplitude, -0.4f, -0.001f);
+            Assert.InRange(smoother.ReflectionRateHz, 0.001f, 1f);
+
+            for (int i = 0; i < 100; ++i) smoother.Step(target, Dt);
+
+            Assert.Equal(-0.85f, smoother.ReflectionAmplitude, 0.001f);
+            Assert.Equal(2f, smoother.ReflectionRateHz, 0.001f);
         }
 
         [Fact]
@@ -78,9 +107,11 @@ namespace OpenFreqAudio.Tests
             // A new transmission keys the carrier up from nothing,
             // so it should start at the latest result instead of ramping from the last transmission.
             var smoother = new CarrierSmoother(Params(20f));
-            smoother.Reset(Params(100f, tuneOffsetPpm: 2f));
+            smoother.Reset(Params(100f, tuneOffsetPpm: 2f, reflectionAmplitude: -0.5f, reflectionRateHz: 3f));
             Assert.Equal(100f, smoother.ReceivedSnrDb);
             Assert.Equal(2f, smoother.TuneOffsetPPM);
+            Assert.Equal(-0.5f, smoother.ReflectionAmplitude);
+            Assert.Equal(3f, smoother.ReflectionRateHz);
         }
 
         [Fact]
@@ -95,6 +126,15 @@ namespace OpenFreqAudio.Tests
 
             smoother.Step(Params(90f), Dt);
             Assert.InRange(smoother.ReceivedSnrDb, 90f, 100f - 0.01f);
+        }
+
+        [Fact]
+        public void HoldsTheTwoRayInputsThroughANonFiniteTarget()
+        {
+            var smoother = new CarrierSmoother(Params(20f, reflectionAmplitude: -0.85f, reflectionRateHz: 2f));
+            smoother.Step(Params(20f, reflectionAmplitude: float.NaN, reflectionRateHz: float.PositiveInfinity), Dt);
+            Assert.Equal(-0.85f, smoother.ReflectionAmplitude);
+            Assert.Equal(2f, smoother.ReflectionRateHz);
         }
 
         [Fact]

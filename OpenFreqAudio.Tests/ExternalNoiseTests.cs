@@ -76,7 +76,7 @@ namespace OpenFreqAudio.Tests
                 txPowerWatts: 10.0, noiseFloorDbm: floorDbm, txAltitudeIsMSL: true, rxAltitudeIsMSL: true);
 
             Assert.Equal(0f, ap.TerrainLossDb);
-            Assert.Null(ap.WaterReflectionDb);
+            Assert.Equal(0f, ap.ReflectionAmplitude);
             Assert.Equal(40.0 - FastPathAudioSim.SystemLossDb - ap.FreeSpaceLossDb, ap.ReceivedDb, 0.001);
             Assert.Equal(ap.ReceivedDb - floorDbm, ap.ReceivedSnrDb, 0.001);
 

@@ -61,9 +61,24 @@ namespace OpenFreqAudio
         // Zero when the first Fresnel zone was proven clear, or the path was too short to profile.
         public float TerrainLossDb;
 
-        // Two-ray gain (dB, <= 0) from the reflection off water. Also already folded into ReceivedDb.
-        // Null when the path has no water reflection.
-        public float? WaterReflectionDb;
+        // Params for two-ray reflection off of water.
+        // The nulls are often faster than physics updates,
+        // so two-ray interference is applied per sample, like AM effects.
+        // (see ReflectionFader).
+
+        // The signed amplitude R of the reflected ray, relative to the direct ray.
+        // 0 when the path has no water reflection.
+        public float ReflectionAmplitude;
+
+        // How fast the reflection phase turns, in Hz: (d delta / dt) / wavelength,
+        // where delta is how much longer the reflected path is than the direct path.
+        // 0 when a velocity is missing.
+        public float ReflectionRateHz;
+
+        // The reflection phase 2π · delta / wavelength, wrapped to [0, 2π).
+        // The positions are not exact to a wavelength, so the mixer reads this only at the start
+        // of a transmission. After that, only ReflectionRateHz moves the phase.
+        public float ReflectionPhase;
 
         public int RadioFrequencyKHz;
 
@@ -75,7 +90,7 @@ namespace OpenFreqAudio
 
         public override string ToString()
         {
-            return $"ReceivedDb: {ReceivedDb}, ReceivedSnrDb: {ReceivedSnrDb}, FreeSpaceLossDb: {FreeSpaceLossDb}, TerrainLossDb: {TerrainLossDb}, WaterReflectionDb: {WaterReflectionDb}, TuneOffsetPPM: {TuneOffsetPPM}";
+            return $"ReceivedDb: {ReceivedDb}, ReceivedSnrDb: {ReceivedSnrDb}, FreeSpaceLossDb: {FreeSpaceLossDb}, TerrainLossDb: {TerrainLossDb}, ReflectionAmplitude: {ReflectionAmplitude}, ReflectionRateHz: {ReflectionRateHz}, ReflectionPhase: {ReflectionPhase}, TuneOffsetPPM: {TuneOffsetPPM}";
         }
     }
 
@@ -85,7 +100,7 @@ namespace OpenFreqAudio
     public class FastPathAudioSim
     {
         // Physical constants
-        private const double EarthRadius = 6378000.0; // meters
+        internal const double EarthRadius = 6378000.0; // meters
         private const double SpeedOfLight = 299792458.0; // m/s
         private const double FourPi = 12.566370614359172; // 4 * π (precomputed)
         private const double FT_TO_M = HeightPyramid.FeetToMeters; // 0.3048; pyramid stores raw int16 feet
@@ -349,7 +364,9 @@ namespace OpenFreqAudio
             // So this model leaves an over-land path with no lobing, which is too clean.
             // A first stab might scale R by a land coefficient
             // (though modeling terrain roughness from BMS theater data would be a fun challenge).
-            double twoRayDb = 0.0;
+            //
+            // Calculate R, the phase, and the fade rate.
+            // The mixer applies the two-ray gain per sample (see ReflectionFader).
             if (dist2D > 1.0 && TryFindWaterReflection(txXVal, txYVal, txAltVal, rxXVal, rxYVal, rxAltVal,
                     out double txTop, out double rxTop, out double specX, out double specY))
             {
@@ -406,31 +423,27 @@ namespace OpenFreqAudio
                 // Effective reflection amplitude (P.528 RTg = Rg·Dv·Fr). Negative: grazing
                 // seawater inverts phase.
                 double R = -seaR0 * roughAmp * waterFraction * divergence * rayLengthFactor;
+                ap.ReflectionAmplitude = (float)R;
 
-                // Two-ray interference relative to free-space unit amplitude:
-                //   |1 + R·exp(jφ)| = sqrt(1 + R² + 2R·cosφ).
-                // Single evaluation at the centre frequency: averaging over the voice bandwidth
-                // is a no-op (two-ray coherence bandwidth ≫ a few kHz).
-                double phiRad = 2.0 * Math.PI * delta / wavelength;
-                double totalAmp = Math.Sqrt(1.0 + R * R + 2.0 * R * Math.Cos(phiRad));
-                // Cap at unity (no boost above free space): ITU-R P.528-5 §8 eq (64),
-                // WRL = min(|1 + R|, 1). P.528 treats the LOS two-ray region as loss-only.
-                totalAmp = Math.Min(totalAmp, 1.0);
-                twoRayDb = 20.0 * Math.Log10(Math.Max(1e-12, totalAmp));
-                ap.WaterReflectionDb = (float)twoRayDb;
+                double phase = (2.0 * Math.PI * delta / wavelength) % (2.0 * Math.PI);
+                if (phase < 0.0) phase += 2.0 * Math.PI;
+                ap.ReflectionPhase = (float)phase;
+
+                if (txVelocity.HasValue && rxVelocity.HasValue)
+                {
+                    ap.ReflectionRateHz = (float)ReflectionRateHz(
+                        txXVal, txYVal, txAltVal, txTop, txVelocity.Value,
+                        rxXVal, rxYVal, rxAltVal, rxTop, rxVelocity.Value,
+                        wavelength);
+                }
 
                 #if DEBUG
                 _logger.LogDebug($"Two-Ray Model:");
                 _logger.LogDebug($"  specFrac={txTop / (txTop + rxTop):F3}, waterFraction={waterFraction:F3}");
                 _logger.LogDebug($"  delta={delta:F2}m, sinPsi={sinPsi:F4}, divergence={divergence:F3}");
-                _logger.LogDebug($"  R={R:F4}, twoRayDb={twoRayDb:F2} dB");
+                _logger.LogDebug($"  R={R:F4}, phase={phase:F3} rad, rate={ap.ReflectionRateHz:F3} Hz");
                 #endif
             }
-
-            // twoRayDb ≤ 0: loss-only after the unity cap (P.528 eq 64) — a destructive null
-            // subtracts, constructive interference is capped at free space. Applied before terrain
-            // so an over-water path already in a null still accumulates terrain loss on top.
-            ap.ReceivedDb += (float)twoRayDb;
 
             // Doppler shift
             if (txVelocity.HasValue && rxVelocity.HasValue)
@@ -521,6 +534,55 @@ namespace OpenFreqAudio
             double delta = (L1 + L2) - Ld;
             double sinPsi = Math.Abs((a * Math.Cos(phi) - rEff) / Math.Max(1e-6, L1));
             return (delta, L1, L2, sinPsi);
+        }
+
+        /// <summary>
+        /// How fast the two-ray phase rotates, in Hz
+        /// </summary>
+        /// <remarks>
+        /// The path-length excess is how much longer the reflected path (transmitter to specular point
+        /// to receiver) is than the direct path. The phase is 2π · excess / wavelength.
+        ///
+        /// This is a central difference over <see cref="ReflectionRateStepSeconds"/> (50 ms).
+        /// We move the transmitter and the receiver along their velocities to 25 ms before now
+        /// and 25 ms after now.
+        /// <see cref="TwoRaySpecularGeometry"/> gives the excess at each of these two times,
+        /// and the rate is their difference divided by the 50 ms between them.
+        /// Error falls as a square of that time.
+        /// An analytic derivative would have to change with each change to that geometry.
+        /// The effective earth radius changes with altitude, so each of the two times gets its own.
+        /// The heights stay above the same water surface,
+        /// and the specular point is not found again, since it moves very little in 50 ms.
+        /// </remarks>
+        /// <param name="txAltMsl">The transmitter altitude above mean sea level, in meters</param>
+        /// <param name="txTop">The transmitter height above the water surface, in meters</param>
+        /// <param name="rxAltMsl">The receiver altitude above mean sea level, in meters</param>
+        /// <param name="rxTop">The receiver height above the water surface, in meters</param>
+        internal static double ReflectionRateHz(
+            double txX, double txY, double txAltMsl, double txTop, (double x, double y, double z) txVelocity,
+            double rxX, double rxY, double rxAltMsl, double rxTop, (double x, double y, double z) rxVelocity,
+            double wavelength)
+        {
+            /// Chosen arbitrarily based on how rapidly geometry changes in typical scenarios.
+            /// (Based on a weekend event log, provides << 1% error
+            /// from the actual derivative in almost all cases).
+            const double ReflectionRateStepSeconds = 0.05;
+            const double halfStep = ReflectionRateStepSeconds / 2.0;
+            double rate = (Delta(halfStep) - Delta(-halfStep)) / ReflectionRateStepSeconds / wavelength;
+            /// Clamp the rate to avoid absurd values from lag.
+            return Math.Clamp(rate, -2000.0, 2000.0);
+
+            double Delta(double t)
+            {
+                double dx = rxX + rxVelocity.x * t - (txX + txVelocity.x * t);
+                double dy = rxY + rxVelocity.y * t - (txY + txVelocity.y * t);
+                double rEff = CalculateKAvg(txAltMsl + txVelocity.z * t, rxAltMsl + rxVelocity.z * t) * EarthRadius;
+                return TwoRaySpecularGeometry(
+                    Math.Max(0.0, txTop + txVelocity.z * t),
+                    Math.Max(0.0, rxTop + rxVelocity.z * t),
+                    Math.Sqrt(dx * dx + dy * dy),
+                    rEff).delta;
+            }
         }
 
         // Refractivity model constants (SAND2012-10690 §3.1, eqs 23-25)

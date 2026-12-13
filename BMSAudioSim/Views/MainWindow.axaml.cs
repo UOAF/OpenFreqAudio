@@ -818,8 +818,10 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
         UpdateProfileGraph(audioParams1, audioParams2);
 
         Power1Text.Text = audioParams1.ReceivedDb.ToString("F1");
+        Reflection1Text.Text = DescribeReflection(audioParams1);
 
         Power2Text.Text = audioParams2.ReceivedDb.ToString("F1");
+        Reflection2Text.Text = DescribeReflection(audioParams2);
 
         _signal1Params = audioParams1;
         _signal2Params = audioParams2;
@@ -831,6 +833,10 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
         _radioPlayback.UpdateStreamParams(_stream1Id, _signal1Params);
         _radioPlayback.UpdateStreamParams(_stream2Id, _signal2Params);
     }
+
+    // The power above does not include the water reflection. The mixer fades the carrier by it per sample.
+    private static string DescribeReflection(AudioParams p) =>
+        p.ReflectionAmplitude == 0f ? "none" : $"R {p.ReflectionAmplitude:F2}, {p.ReflectionRateHz:F2} Hz";
 
     private void UpdatePositionDisplay()
     {
