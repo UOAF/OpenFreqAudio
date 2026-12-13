@@ -368,7 +368,7 @@ namespace OpenFreqAudio
             // Calculate R, the phase, and the fade rate.
             // The mixer applies the two-ray gain per sample (see ReflectionFader).
             if (dist2D > 1.0 && TryFindWaterReflection(txXVal, txYVal, txAltVal, rxXVal, rxYVal, rxAltVal,
-                    out double txTop, out double rxTop, out double specX, out double specY))
+                    effectiveEarthRadius, out double txTop, out double rxTop, out double specX, out double specY))
             {
                 // Sea values. Lakes, rivers and lagoons use them too, for now.
                 const double seaR0 = 0.95;           // baseline seawater reflection magnitude
@@ -376,73 +376,77 @@ namespace OpenFreqAudio
 
                 double R_eff = effectiveEarthRadius;
 
-                // Curved-earth law-of-cosines geometry: specular path-length excess,
+                // Curved-earth geometry: specular path-length excess,
                 // reflected legs L1/L2, and the grazing-angle sine.
                 var (delta, L1, L2, sinPsi) = TwoRaySpecularGeometry(txTop, rxTop, dist2D, R_eff);
 
-                // Ament/Miller-Brown specular roughness factor (power form → amplitude).
-                double roughPow = Math.Exp(-Math.Pow(4.0 * Math.PI * sigmaSeaDefault * sinPsi / wavelength, 2.0));
-                double roughAmp = Math.Sqrt(Math.Max(1e-8, roughPow));
-
-                // Divergence factor: the convex earth spreads the reflected ray, lowering its
-                // amplitude. Full ITU-R P.528-5 §8 eq (59).
-                // This holds at steeper reflection angles, not just grazing ones.
-                // (The classic form from "Propagation of Short Radio Waves" (Kerr, 1951) is its sin²ψ→0 limit).
-                // Rr is the reduced reflected-ray length r1·r2/(r1+r2)
-                // (eqs 57-58, with our exact slant legs L1/L2 in place of D1,2/cosψ)
-                // aa = effective Earth radius.
-                // Replaces the old ad-hoc range fade.
-                double sinPsiSafe = Math.Max(sinPsi, 1e-6);
-                double rr = L1 * L2 / Math.Max(L1 + L2, 1.0);
-                double divTerm2 = 2.0 * rr * (1.0 + sinPsi * sinPsi) / (R_eff * sinPsiSafe);
-                double divTerm3 = 2.0 * rr / R_eff;
-                double divergence = 1.0 / Math.Sqrt(1.0 + divTerm2 + divTerm3 * divTerm3);
-
-                // Local water fraction over the projected first-Fresnel footprint around the
-                // specular point (elongated along the path at grazing) — handles coastlines,
-                // and rivers narrower than the footprint.
-                double f1Spec = Math.Sqrt(wavelength * L1 * L2 / Math.Max(L1 + L2, 1.0));
-                double halfLen = f1Spec / Math.Max(sinPsi, 1e-3);
-                double ux = (rxXVal - txXVal) / dist2D, uy = (rxYVal - txYVal) / dist2D;
-                const int footprintSamples = 7;
-                int waterHits = 0;
-                for (int s = 0; s < footprintSamples; s++)
+                // Past the limit of line of sight, no point on the sphere is visible from both antennas.
+                if (sinPsi > 0.0)
                 {
-                    double frac = (s - (footprintSamples - 1) / 2.0) / ((footprintSamples - 1) / 2.0);
-                    double off = frac * halfLen;
-                    if (IsWater(specX + ux * off, specY + uy * off)) waterHits++;
+                    // Ament/Miller-Brown specular roughness factor (power form → amplitude).
+                    double roughPow = Math.Exp(-Math.Pow(4.0 * Math.PI * sigmaSeaDefault * sinPsi / wavelength, 2.0));
+                    double roughAmp = Math.Sqrt(Math.Max(1e-8, roughPow));
+
+                    // Divergence factor: the convex earth spreads the reflected ray, lowering its
+                    // amplitude. Full ITU-R P.528-5 §8 eq (59).
+                    // This holds at steeper reflection angles, not just grazing ones.
+                    // (The classic form from "Propagation of Short Radio Waves" (Kerr, 1951) is its sin²ψ→0 limit).
+                    // Rr is the reduced reflected-ray length r1·r2/(r1+r2)
+                    // (eqs 57-58, with our exact slant legs L1/L2 in place of D1,2/cosψ)
+                    // aa = effective Earth radius.
+                    // Replaces the old ad-hoc range fade.
+                    double sinPsiSafe = Math.Max(sinPsi, 1e-6);
+                    double rr = L1 * L2 / Math.Max(L1 + L2, 1.0);
+                    double divTerm2 = 2.0 * rr * (1.0 + sinPsi * sinPsi) / (R_eff * sinPsiSafe);
+                    double divTerm3 = 2.0 * rr / R_eff;
+                    double divergence = 1.0 / Math.Sqrt(1.0 + divTerm2 + divTerm3 * divTerm3);
+
+                    // Local water fraction over the projected first-Fresnel footprint around the
+                    // specular point (elongated along the path at grazing) — handles coastlines,
+                    // and rivers narrower than the footprint.
+                    double f1Spec = Math.Sqrt(wavelength * L1 * L2 / Math.Max(L1 + L2, 1.0));
+                    double halfLen = f1Spec / Math.Max(sinPsi, 1e-3);
+                    double ux = (rxXVal - txXVal) / dist2D, uy = (rxYVal - txYVal) / dist2D;
+                    const int footprintSamples = 7;
+                    int waterHits = 0;
+                    for (int s = 0; s < footprintSamples; s++)
+                    {
+                        double frac = (s - (footprintSamples - 1) / 2.0) / ((footprintSamples - 1) / 2.0);
+                        double off = frac * halfLen;
+                        if (IsWater(specX + ux * off, specY + uy * off)) waterHits++;
+                    }
+                    double waterFraction = (double)waterHits / footprintSamples;
+
+                    // Ray-length factor (ITU-R P.528-5 §8 eq (60)/(61): Fr = min(r0/r12, 1)). The
+                    // reflected ray is longer than the direct ray (r12 = L1+L2; r0 = r12 − delta),
+                    // so it spreads more and arrives weaker: Fr = 1 − delta/(L1+L2). Bites only when
+                    // the direct ray dominates — both terminals high and close (two aircraft).
+                    double rayLengthFactor = Math.Min(1.0 - delta / Math.Max(L1 + L2, 1.0), 1.0);
+
+                    // Effective reflection amplitude (P.528 RTg = Rg·Dv·Fr). Negative: grazing
+                    // seawater inverts phase.
+                    double R = -seaR0 * roughAmp * waterFraction * divergence * rayLengthFactor;
+                    ap.ReflectionAmplitude = (float)R;
+
+                    double phase = (2.0 * Math.PI * delta / wavelength) % (2.0 * Math.PI);
+                    if (phase < 0.0) phase += 2.0 * Math.PI;
+                    ap.ReflectionPhase = (float)phase;
+
+                    if (txVelocity.HasValue && rxVelocity.HasValue)
+                    {
+                        ap.ReflectionRateHz = (float)ReflectionRateHz(
+                            txXVal, txYVal, txAltVal, txTop, txVelocity.Value,
+                            rxXVal, rxYVal, rxAltVal, rxTop, rxVelocity.Value,
+                            wavelength);
+                    }
+
+                    #if DEBUG
+                    _logger.LogDebug($"Two-Ray Model:");
+                    _logger.LogDebug($"  specFrac={SpecularFraction(txTop, rxTop, dist2D, R_eff):F3}, waterFraction={waterFraction:F3}");
+                    _logger.LogDebug($"  delta={delta:F2}m, sinPsi={sinPsi:F4}, divergence={divergence:F3}");
+                    _logger.LogDebug($"  R={R:F4}, phase={phase:F3} rad, rate={ap.ReflectionRateHz:F3} Hz");
+                    #endif
                 }
-                double waterFraction = (double)waterHits / footprintSamples;
-
-                // Ray-length factor (ITU-R P.528-5 §8 eq (60)/(61): Fr = min(r0/r12, 1)). The
-                // reflected ray is longer than the direct ray (r12 = L1+L2; r0 = r12 − delta),
-                // so it spreads more and arrives weaker: Fr = 1 − delta/(L1+L2). Bites only when
-                // the direct ray dominates — both terminals high and close (two aircraft).
-                double rayLengthFactor = Math.Min(1.0 - delta / Math.Max(L1 + L2, 1.0), 1.0);
-
-                // Effective reflection amplitude (P.528 RTg = Rg·Dv·Fr). Negative: grazing
-                // seawater inverts phase.
-                double R = -seaR0 * roughAmp * waterFraction * divergence * rayLengthFactor;
-                ap.ReflectionAmplitude = (float)R;
-
-                double phase = (2.0 * Math.PI * delta / wavelength) % (2.0 * Math.PI);
-                if (phase < 0.0) phase += 2.0 * Math.PI;
-                ap.ReflectionPhase = (float)phase;
-
-                if (txVelocity.HasValue && rxVelocity.HasValue)
-                {
-                    ap.ReflectionRateHz = (float)ReflectionRateHz(
-                        txXVal, txYVal, txAltVal, txTop, txVelocity.Value,
-                        rxXVal, rxYVal, rxAltVal, rxTop, rxVelocity.Value,
-                        wavelength);
-                }
-
-                #if DEBUG
-                _logger.LogDebug($"Two-Ray Model:");
-                _logger.LogDebug($"  specFrac={txTop / (txTop + rxTop):F3}, waterFraction={waterFraction:F3}");
-                _logger.LogDebug($"  delta={delta:F2}m, sinPsi={sinPsi:F4}, divergence={divergence:F3}");
-                _logger.LogDebug($"  R={R:F4}, phase={phase:F3} rad, rate={ap.ReflectionRateHz:F3} Hz");
-                #endif
             }
 
             // Doppler shift
@@ -483,14 +487,16 @@ namespace OpenFreqAudio
         /// we measure the heights from Hw instead, and find the specular point again.
         /// For water at 0 m, this is the same as measuring from 0 m.
         /// </remarks>
+        /// <param name="rEff">The effective earth radius, in meters</param>
         /// <param name="txTop">TX antenna height above the water surface, in meters</param>
         /// <param name="rxTop">RX antenna height above the water surface, in meters</param>
         /// <param name="specX">X of the specular point, in meters</param>
         /// <param name="specY">Y of the specular point, in meters</param>
         private bool TryFindWaterReflection(
-            double txX, double txY, double txAltMsl, double rxX, double rxY, double rxAltMsl,
+            double txX, double txY, double txAltMsl, double rxX, double rxY, double rxAltMsl, double rEff,
             out double txTop, out double rxTop, out double specX, out double specY)
         {
+            double dist2D = Math.Sqrt((rxX - txX) * (rxX - txX) + (rxY - txY) * (rxY - txY));
             txTop = Math.Max(0.0, txAltMsl);
             rxTop = Math.Max(0.0, rxAltMsl);
             (specX, specY) = (txX, txY);
@@ -506,33 +512,83 @@ namespace OpenFreqAudio
             (specX, specY) = SpecularPoint(txTop, rxTop);
             return IsWater(specX, specY);
 
-            // Specular point for unequal antenna heights: flat-earth proportional split
-            // (phi = theta·txTop/(txTop+rxTop)) — exact for a flat earth, good at grazing.
             (double x, double y) SpecularPoint(double txHeight, double rxHeight)
             {
-                double specFrac = txHeight / (txHeight + rxHeight);
+                double specFrac = SpecularFraction(txHeight, rxHeight, dist2D, rEff);
                 return (txX + specFrac * (rxX - txX), txY + specFrac * (rxY - txY));
             }
         }
 
         /// <summary>
+        /// The fraction of the ground distance from the transmitter to the two-ray specular point.
+        /// </summary>
+        /// <remarks>
+        /// The specular point is where two rays meet the sphere of radius R (rEff) at equal angles.
+        /// The split txTop / (txTop + rxTop) gives that point on a flat earth,
+        /// but a sphere curves down in all directions from a given point,
+        /// making each antenna relatively lower.
+        ///
+        /// Let h1 >= h2 be the two antenna heights, and d the ground distance.
+        /// Let d1 be the ground distance from the higher antenna to the specular point.
+        /// When the heights are small compared with R, the heights above the tangent plane are
+        /// h1 - d1²/(2R) and h2 - (d - d1)²/(2R).
+        /// Equal angles on that plane give this cubic:
+        ///     2·d1³ - 3·d·d1² + (d² - 2·R·(h1 + h2))·d1 + 2·R·h1·d = 0
+        /// We use its trigonometric solution.
+        /// It is within about 100 m of the exact point, even near LOS limits.
+        /// That error changes the path-length excess very little,
+        /// because the excess is stationary at the exact point.
+        /// </remarks>
+        internal static double SpecularFraction(double txTop, double rxTop, double dist2D, double rEff)
+        {
+            double hHigh = Math.Max(txTop, rxTop);
+            double hLow = Math.Min(txTop, rxTop);
+            if (hHigh <= 0.0 || dist2D <= 0.0)
+            {
+                return 0.5;
+            }
+
+            double p = 2.0 / Math.Sqrt(3.0) * Math.Sqrt(rEff * (hHigh + hLow) + dist2D * dist2D / 4.0);
+            double acosArg = Math.Clamp(2.0 * rEff * (hHigh - hLow) * dist2D / (p * p * p), -1.0, 1.0);
+            double fromHigh = dist2D / 2.0 + p * Math.Cos((Math.Acos(acosArg) + Math.PI) / 3.0);
+            // Rounding can put the point just past an antenna at 0 m.
+            double highFraction = Math.Clamp(fromHigh / dist2D, 0.0, 1.0);
+            return txTop >= rxTop ? highFraction : 1.0 - highFraction;
+        }
+
+        /// <summary>
         /// Two-ray specular geometry on a curved Earth. Returns the reflected-vs-direct path
         /// length excess (delta, m), the reflected leg lengths L1/L2 (m), and the grazing-angle
-        /// sine. The specular point uses the flat-earth proportional split phi = theta·txTop/
-        /// (txTop+rxTop). For a flat earth (large rEff) the excess tends to 2·txTop·rxTop/dist.
+        /// sine. The specular point is the point of equal angles (see <see cref="SpecularFraction"/>).
+        /// The grazing-angle sine is negative past the limit of line of sight,
+        /// where no point on the sphere is visible from both antennas.
+        /// For a flat earth (large rEff) the excess tends to 2·txTop·rxTop/dist.
         /// </summary>
         internal static (double delta, double L1, double L2, double sinPsi) TwoRaySpecularGeometry(
             double txTop, double rxTop, double dist2D, double rEff)
         {
             double theta = dist2D / rEff;
-            double specFrac = (txTop + rxTop) > 0.0 ? txTop / (txTop + rxTop) : 0.5;
-            double phi = theta * specFrac;
+            double phi = theta * SpecularFraction(txTop, rxTop, dist2D, rEff);
             double a = rEff + txTop, b = rEff + rxTop;
-            double Ld = Math.Sqrt(a * a + b * b - 2.0 * a * b * Math.Cos(theta));
-            double L1 = Math.Sqrt(a * a + rEff * rEff - 2.0 * a * rEff * Math.Cos(phi));
-            double L2 = Math.Sqrt(b * b + rEff * rEff - 2.0 * b * rEff * Math.Cos(theta - phi));
+            // The law of cosines, with 1 - cos x = 2·sin²(x/2):
+            //     a² + b² - 2·a·b·cos x = (a - b)² + 4·a·b·sin²(x/2)
+            // The plain form subtracts terms near 5e13 m², so it has a rounding error near 0.03 m².
+            // Near an antenna a few cm above the water, that gives a NaN or a wrong leg.
+            // In this form, neither term is negative, and no large numbers are subtracted.
+            double sinHalfTheta = Math.Sin(theta / 2.0);
+            double sinHalf1 = Math.Sin(phi / 2.0);
+            double sinHalf2 = Math.Sin((theta - phi) / 2.0);
+            double Ld = Math.Sqrt((txTop - rxTop) * (txTop - rxTop) + 4.0 * a * b * sinHalfTheta * sinHalfTheta);
+            double L1 = Math.Sqrt(txTop * txTop + 4.0 * a * rEff * sinHalf1 * sinHalf1);
+            double L2 = Math.Sqrt(rxTop * rxTop + 4.0 * b * rEff * sinHalf2 * sinHalf2);
             double delta = (L1 + L2) - Ld;
-            double sinPsi = Math.Abs((a * Math.Cos(phi) - rEff) / Math.Max(1e-6, L1));
+            // The two legs meet the sphere at almost the same angle.
+            // Use the leg of the higher antenna, because the other leg has no length at 0 m.
+            // This also makes the result the same in both directions.
+            // The same identity gives a·cos(phi) - rEff = txTop - 2·a·sin²(phi/2).
+            double sinPsi = txTop >= rxTop
+                ? (txTop - 2.0 * a * sinHalf1 * sinHalf1) / Math.Max(1e-6, L1)
+                : (rxTop - 2.0 * b * sinHalf2 * sinHalf2) / Math.Max(1e-6, L2);
             return (delta, L1, L2, sinPsi);
         }
 
@@ -552,7 +608,8 @@ namespace OpenFreqAudio
         /// An analytic derivative would have to change with each change to that geometry.
         /// The effective earth radius changes with altitude, so each of the two times gets its own.
         /// The heights stay above the same water surface,
-        /// and the specular point is not found again, since it moves very little in 50 ms.
+        /// and we do not test for water again, since the specular point moves very little in 50 ms.
+        /// But <see cref="TwoRaySpecularGeometry"/> finds the specular point again at each of the two times.
         /// </remarks>
         /// <param name="txAltMsl">The transmitter altitude above mean sea level, in meters</param>
         /// <param name="txTop">The transmitter height above the water surface, in meters</param>

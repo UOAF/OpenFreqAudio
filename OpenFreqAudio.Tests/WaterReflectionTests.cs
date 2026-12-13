@@ -51,17 +51,6 @@ namespace OpenFreqAudio.Tests
         }
 
         [Fact]
-        public void Sea_GivesTheSameResultAsBeforeTheWaterMerge()
-        {
-            // Before the water merge, the sea was the raw sea floor below 0 ft, and its surface was 0 m.
-            // This is the result of that code for the same path, with the sea floor at -10 m.
-            const double before = -18.3443;
-            using var h = Map(-41, _ => 0);
-            Assert.Equal(before, TwoRayDb(h, 0.0), 4);
-            Assert.NotEqual(0f, Calculate(h, 0.0).ReflectionAmplitude);
-        }
-
-        [Fact]
         public void Lake_MeasuresHeightsFromItsSurface()
         {
             const short lakeFeet = 984; // 300 m
@@ -198,6 +187,55 @@ namespace OpenFreqAudio.Tests
             Assert.Equal(0f, ap.ReflectionAmplitude);
             Assert.Equal(0f, ap.ReflectionRateHz);
             Assert.Equal(0f, ap.ReflectionPhase);
+        }
+
+        // An AWACS and a fighter over the sea, near the limit of line of sight
+        private const double HorizonHigh = 9147.0, HorizonLow = 300.0;
+
+        /// <summary>A 1024 km sea, so the reflection footprint stays on the map near the horizon</summary>
+        private static TerrainHarness HorizonMap() => new(512, 512, (_, _) => -41, 2000.0, (_, _) => 0);
+
+        /// <summary>The given share of the limit of line of sight, in meters</summary>
+        private static double HorizonDistance(double share)
+        {
+            double rEff = FastPathAudioSim.CalculateKAvg(HorizonHigh, HorizonLow) * FastPathAudioSim.EarthRadius;
+            return share * rEff * (Math.Acos(rEff / (rEff + HorizonHigh)) + Math.Acos(rEff / (rEff + HorizonLow)));
+        }
+
+        private static AudioParams CalculateHorizon(TerrainHarness h, double dist2D, double txAlt, double rxAlt,
+            (double, double, double)? txVelocity = null, (double, double, double)? rxVelocity = null) =>
+            h.Sim.CalculateAudioParams(10000.0, 10000.0, txAlt, 10000.0 + dist2D, 10000.0, rxAlt,
+                FrequencyKhz, txAltitudeIsMSL: true, rxAltitudeIsMSL: true,
+                txVelocity: txVelocity, rxVelocity: rxVelocity);
+
+        [Fact]
+        public void PastTheLimitOfLineOfSight_GivesNoReflection()
+        {
+            using var h = HorizonMap();
+            var inside = CalculateHorizon(h, HorizonDistance(0.95), HorizonHigh, HorizonLow);
+            Assert.NotEqual(0f, inside.ReflectionAmplitude);
+
+            var past = CalculateHorizon(h, HorizonDistance(1.01), HorizonHigh, HorizonLow,
+                (0.0, 0.0, 0.0), (0.0, 0.0, 10.0));
+            Assert.Equal(0f, past.ReflectionAmplitude);
+            Assert.Equal(0f, past.ReflectionPhase);
+            Assert.Equal(0f, past.ReflectionRateHz);
+        }
+
+        [Fact]
+        public void NearTheLimitOfLineOfSight_TheReflectionIsTheSameInBothDirections()
+        {
+            // At 90% of the limit, the flat-earth split gave a -6.5 dB null when the AWACS transmitted,
+            // and a -18.9 dB null when the fighter transmitted.
+            using var h = HorizonMap();
+            double dist2D = HorizonDistance(0.9);
+            var there = CalculateHorizon(h, dist2D, HorizonHigh, HorizonLow);
+            var back = CalculateHorizon(h, dist2D, HorizonLow, HorizonHigh);
+
+            Assert.Equal(there.ReflectionAmplitude, back.ReflectionAmplitude, 1e-5f);
+            Assert.Equal(there.ReflectionPhase, back.ReflectionPhase, 1e-3f);
+            double nullDb = 20.0 * Math.Log10(1.0 - Math.Abs(there.ReflectionAmplitude));
+            Assert.Equal(-5.2, nullDb, 0.3);
         }
     }
 }
