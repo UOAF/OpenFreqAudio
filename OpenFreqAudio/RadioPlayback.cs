@@ -355,6 +355,19 @@ public class RadioPlayback : IDisposable
     public void PushSidetone(ReadOnlySpan<float> samples) => _sidetoneBuffer.Write(samples);
     public void ClearSidetone() => _sidetoneBuffer.Clear();
 
+    // Voices heard in person, mixed in beside the radios without any radio effects.
+    private readonly ClearVoiceMixer _clearVoice = new();
+
+    /// <inheritdoc cref="ClearVoiceMixer.Push"/>
+    public void PushClearVoice(string speakerId, ReadOnlySpan<short> audio, float left, float right,
+        float cutoffHz = float.PositiveInfinity) => _clearVoice.Push(speakerId, audio, left, right, cutoffHz);
+
+    /// <inheritdoc cref="ClearVoiceMixer.Remove"/>
+    public void RemoveClearVoice(string speakerId) => _clearVoice.Remove(speakerId);
+
+    /// <summary>Silences every voice heard in person.</summary>
+    public void StopClearVoices() => _clearVoice.Clear();
+
     // --- Session capture (one combined stereo mix: incoming as heard with pan + own voice centered,
     //     with the radio tone of OwnVoiceRadioRenderer). The mix can be written to an Ogg Opus file
     //     OR streamed to a separate playback device (e.g. a virtual cable). Exclusive in practice,
@@ -1526,6 +1539,9 @@ public class RadioPlayback : IDisposable
                 }
             }
 
+            // Not affected by 3D effects or by our own transmissions: we hear people beside us while we talk.
+            _clearVoice.Mix(_stereoBuffer.AsSpan(0, stereoOutputSamples), MasterVolume);
+
             // Capture for the session recording/monitor BEFORE sidetone is mixed in, so the
             // incoming side is "as heard" minus our own raw mic loopback. Our own voice
             // is added back rendered through the radio FX (CaptureRecordingFrame).
@@ -1787,6 +1803,7 @@ public class RadioPlayback : IDisposable
         }
 
         ClearTransmittingFrequencies();
+        StopClearVoices();
 
         // 5. Free BASS device
         try
