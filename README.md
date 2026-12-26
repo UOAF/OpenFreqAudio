@@ -44,6 +44,7 @@ Frequency-appropriate ambient noise based on radio type:
 - **Cockpit**: Engine rumble, avionics hum, airflow
 - **Ground vehicle**: Engine and movement sounds
 - **Stationary station**: Clean radio room ambiance
+- **Handset**: Muffled, with no noise of its own (e.g. for OpenSpot capture)
 
 ## Architecture
 

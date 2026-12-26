@@ -221,13 +221,16 @@ public static class RadioStationPresets
     public static readonly RadioStationPreset JTAC = new(
         name: "JTAC",
         category: "Ground Military",
-        antennaElevation: 2.0,
-        txPower: 5.0,
-        noiseFigure: 8.0,
-        minPpm: 2.0, // Field tactical radio, environmental stress
-        maxPpm: 10.0,
-        ambientNoiseType: AmbientNoiseType.Ground, // Make it a bit more messy
-        description: "Joint Terminal Attack Controller with tactical radio"
+        // AN/PRC-117F
+        antennaElevation: 2.0, // Worn on the back, with the antenna just above the head
+        txPower: 10.0, // The highest AM carrier power, 1-10W
+        // From the AM sensitivity: -110 dBm for 10 dB SINAD at 70% modulation
+        // 11 dB above the floor (18 dB is for 30%)
+        noiseFigure: 14.0,
+        minPpm: 0.0, // Frequency stability: 1 x 10^-6
+        maxPpm: 1.0,
+        ambientNoiseType: AmbientNoiseType.Handset, // On foot. OpenFreq mixes in the real sound from OpenSpot.
+        description: "Joint Terminal Attack Controller with AN/PRC-117F manpack radio"
     );
 
     public static readonly RadioStationPreset TacticalVehicle = new(
