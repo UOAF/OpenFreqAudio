@@ -56,6 +56,7 @@ Core audio engine library providing:
 - RF propagation simulation (`FastPathAudioSim`)
 - Audio effects processing (`RadioEffect`)
 - Real-time mixing and playback (`RadioPlayback`, `RadioMixer`)
+- Voices heard in person, without radio effects (`ClearVoiceMixer`)
 - Background noise generation (`BackgroundNoiseGenerator`)
 - DEM (Digital Elevation Model) terrain integration
 
