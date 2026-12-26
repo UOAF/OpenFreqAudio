@@ -359,8 +359,8 @@ public class RadioPlayback : IDisposable
     private readonly ClearVoiceMixer _clearVoice = new();
 
     /// <inheritdoc cref="ClearVoiceMixer.Push"/>
-    public void PushClearVoice(string speakerId, ReadOnlySpan<short> audio, float left, float right) =>
-        _clearVoice.Push(speakerId, audio, left, right);
+    public void PushClearVoice(string speakerId, ReadOnlySpan<short> audio, float left, float right,
+        float cutoffHz = float.PositiveInfinity) => _clearVoice.Push(speakerId, audio, left, right, cutoffHz);
 
     /// <inheritdoc cref="ClearVoiceMixer.Remove"/>
     public void RemoveClearVoice(string speakerId) => _clearVoice.Remove(speakerId);

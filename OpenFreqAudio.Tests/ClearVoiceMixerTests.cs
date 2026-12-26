@@ -85,6 +85,37 @@ public class ClearVoiceMixerTests
         Assert.All(voice, s => Assert.InRange(s, 0.49f, 0.51f));
     }
 
+    /// <summary>RMS of a tone's second half, relative to the tone itself, in dB.</summary>
+    private static double ToneDb(double hz, float cutoffHz)
+    {
+        var tone = Enumerable.Range(0, 5 * Frame)
+            .Select(n => (short)(Math.Sin(2 * Math.PI * hz * n / AudioFormat.SampleRate) * 16000)).ToArray();
+        var mixer = new ClearVoiceMixer();
+        mixer.Push("a", tone, 1, 1, cutoffHz);
+        var heard = Mix(mixer, 4 * Frame).Skip(4 * Frame);
+        return 20 * Math.Log10(Math.Sqrt(heard.Average(s => (double)s * s)) / (16000.0 / short.MaxValue / Math.Sqrt(2)));
+    }
+
+    [Theory]
+    [InlineData(200, float.PositiveInfinity, 0)]
+    [InlineData(8000, float.PositiveInfinity, 0)]
+    [InlineData(200, 1000, -0.3)]
+    [InlineData(1000, 1000, -6)]
+    [InlineData(4000, 1000, -24)]
+    public void MufflesAboveTheCutoff(double hz, float cutoffHz, double expectedDb) =>
+        Assert.Equal(expectedDb, ToneDb(hz, cutoffHz), tolerance: 0.7);
+
+    [Fact]
+    public void NeverSteps_WhenACarDoorShuts()
+    {
+        var mixer = new ClearVoiceMixer();
+        mixer.Push("a", Constant(2 * Frame, 1), 1, 1);
+        Mix(mixer, 480);
+        mixer.Push("a", Constant(2 * Frame, 1), 0.3f, 0.3f, 1000);
+        var stereo = Mix(mixer, 480);
+        for (var i = 2; i < stereo.Length; i++) Assert.InRange(Math.Abs(stereo[i] - stereo[i - 2]), 0, 0.01f);
+    }
+
     [Fact]
     public void DropsTheOldestAudio_WhenItFallsBehind()
     {
