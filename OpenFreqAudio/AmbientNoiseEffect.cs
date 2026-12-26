@@ -22,6 +22,11 @@ public enum AmbientNoiseType
 
     /// <summary>Stationary ground station or AWACS.</summary>
     Stationary,
+
+    // Clients send this type as a number, so add new ones at the end.
+
+    /// <summary>Radio handset on foot: muffled, with no noise of its own.</summary>
+    Handset,
 }
 
 /// <summary>
@@ -59,6 +64,7 @@ internal static class AmbientNoiseEffectFactory
             AmbientNoiseType.AirGeneric => new AirGenericAmbientEffect(sampleRate, strength),
             AmbientNoiseType.Ground     => new GroundAmbientEffect(sampleRate, strength),
             AmbientNoiseType.Stationary => new StationaryAmbientEffect(sampleRate, strength),
+            AmbientNoiseType.Handset    => new HandsetAmbientEffect(sampleRate),
             _                           => NullAmbientEffect.Instance,
         };
 }
@@ -687,6 +693,35 @@ internal sealed class StationaryAmbientEffect : IAmbientNoiseEffect
             _roomLP = lp;
 
             buffer[idx] = dry + volume * (lp - dry);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Handset — on foot with a manpack or handheld radio
+// ---------------------------------------------------------------------------
+
+/// <summary>
+/// Muffles like <see cref="GroundAmbientEffect"/> but adds no engine or vehicle noise. The sender mixes in the real
+/// sound around the operator, see <see cref="HandsetMicrophone"/>.
+/// Signal chain:
+///   clean PCM
+///   → [PreFade]  handset coloration: LPF 2000 Hz
+///   → RF fading  (handled by RadioEffect)
+/// </summary>
+internal sealed class HandsetAmbientEffect(int sampleRate) : IAmbientNoiseEffect
+{
+    private const float CutoffHz = 2000f;
+    private readonly float _a = MathF.Exp(-2f * MathF.PI * CutoffHz / sampleRate);
+    private float _lp;
+
+    public void ApplyPreFade(float[] buffer, int offset, int frames, float volume)
+    {
+        for (int i = offset; i < offset + frames; i++)
+        {
+            float dry = buffer[i];
+            _lp = _a * _lp + (1f - _a) * dry;
+            buffer[i] = dry + volume * (_lp - dry);
         }
     }
 }
